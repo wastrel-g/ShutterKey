@@ -27,6 +27,8 @@ extension TestDriver {
         var inFlight = 0
         var peak = 0
         var cancelledOnEntry = 0
+        var holdNext = false
+        var suspended: CheckedContinuation<Void, Never>?
         let monitor = CameraMonitor(
             readPolicy: { policy }, activity: { activity },
             verify: {
@@ -35,7 +37,10 @@ extension TestDriver {
                 peak = max(peak, inFlight)
                 calls += 1
                 defer { inFlight -= 1 }
-                try? await Task.sleep(for: .milliseconds(8))
+                if holdNext {
+                    holdNext = false
+                    await withCheckedContinuation { suspended = $0 }
+                }
                 return .hidden
             }, now: { clock }, pollInterval: .milliseconds(40))
         monitor.start()
@@ -46,17 +51,21 @@ extension TestDriver {
         monitor.checkFreshness()
         check(!monitor.confirmed && monitor.state.activity == .checking, "expired confirmation hidden immediately")
         check(await monitor.verifyRestriction(), "fresh result replaces expired confirmation")
+        holdNext = true
         monitor.refresh(recheck: true)
         check(!monitor.state.isBlocked && monitor.state.activity == .checking, "explicit check hides prior result")
-        while inFlight == 0 { await Task.yield() }
+        await waitFor { suspended != nil }
+        let beforeBurst = calls
         for index in 0..<8 {
             activity = index.isMultiple(of: 2) ? .unavailable : .idle
             monitor.refresh()
         }
-        try await Task.sleep(for: .milliseconds(28))
-        check(monitor.confirmed && peak == 1 && cancelledOnEntry == 0, "one helper for a burst of events")
+        suspended?.resume()
+        suspended = nil
+        await waitFor { monitor.confirmed }
+        check(calls == beforeBurst + 1 && peak == 1 && cancelledOnEntry == 0, "one helper for a burst of events")
         policy = .unmanaged
-        try await Task.sleep(for: .milliseconds(90))
+        await waitFor { monitor.state.policy == .unmanaged }
         check(!monitor.confirmed && monitor.state.policy == .unmanaged, "missed notification after follow-up polls")
         policy = .denied
         monitor.refresh()

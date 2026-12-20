@@ -48,6 +48,15 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         checks += 1
     }
 
+    func waitFor(_ condition: () async -> Bool, line: Int = #line) async {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < deadline {
+            if await condition() { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        check(false, "state transition timed out", line: line)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let gate = OwnerGate { [unowned self] action in
             check(action == .quit, "quit authorization")

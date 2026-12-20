@@ -91,14 +91,20 @@ private final class MenuDriver: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    private func click(_ button: MenuButton, window: NSWindow) {
+    private func click(_ button: MenuButton) {
+        guard let window = button.window, let content = window.contentView else { fail("Detached button") }
         let point = button.convert(NSPoint(x: 24, y: button.bounds.midY), to: nil)
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            NSApp.postEvent(
-                NSEvent.mouseEvent(
-                    with: type, location: point, modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!, atStart: false)
+        let hit = content.hitTest(content.superview?.convert(point, from: nil) ?? point)
+        guard let hit, hit === button else { fail("The icon did not hit its button") }
+        func event(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+        }
+        // Start with a move so AppKit can highlight the view before the click.
+        for type in [NSEvent.EventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+            NSApp.postEvent(event(type), atStart: false)
         }
     }
 
@@ -155,11 +161,11 @@ private final class MenuDriver: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 return
             }
             if scenario == "mouse" {
-                click(camera, window: window)
+                click(camera)
                 return
             }
             if scenario == "update-mouse" {
-                click(button, window: window)
+                click(button)
                 return
             }
             if scenario == "plain" && menu.highlightedItem != nil { fail("Expected no initial selection") }

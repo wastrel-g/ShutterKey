@@ -107,14 +107,6 @@ extension TestDriver {
         }
     }
 
-    private func waitFor(_ condition: () async -> Bool, line: Int = #line) async {
-        for _ in 0..<400 {
-            if await condition() { return }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        check(false, "update state timed out", line: line)
-    }
-
     private func updateMenu(current: ReleaseVersion, newer: ReleaseVersion) async {
         let domain = "ShutterKeyTests." + UUID().uuidString
         let preferences = UserDefaults(suiteName: domain)!

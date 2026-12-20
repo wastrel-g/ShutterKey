@@ -126,7 +126,7 @@ extension TestDriver {
             if expiring?.progress == .expired { expiredInMenu = true }
         }
         expiring.receive(.unmanaged)
-        try await Task.sleep(for: .milliseconds(200))
+        await waitFor { expiredInMenu }
         check(expiredInMenu && expiring.progress == .expired, "timer redraws setup without a camera event")
         expiring.cancelWaiting()
         expiring.stop()
