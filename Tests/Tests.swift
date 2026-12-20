@@ -38,16 +38,7 @@ final class FakeLogin: LoginService {
 final class TestDriver: NSObject, NSApplicationDelegate {
     private var checks = 0
     private var quitAttempts = 0
-    private lazy var subject = AppDelegate(
-        gate: OwnerGate { [unowned self] action in
-            check(action == .quit, "quit authorization")
-            quitAttempts += 1
-            if quitAttempts == 1 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { NSApp.terminate(nil) }
-                return .cancelled
-            }
-            return .granted
-        })
+    private var subject: AppDelegate?
 
     func check(_ success: Bool, _ message: String, line: Int = #line) {
         guard success else {
@@ -58,6 +49,16 @@ final class TestDriver: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let gate = OwnerGate { [unowned self] action in
+            check(action == .quit, "quit authorization")
+            quitAttempts += 1
+            if quitAttempts == 1 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { NSApp.terminate(nil) }
+                return .cancelled
+            }
+            return .granted
+        }
+        subject = AppDelegate(gate: gate, login: FakeLogin())
         Task {
             do {
                 try bundle()
@@ -288,7 +289,7 @@ final class TestDriver: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        subject.applicationShouldTerminate(sender)
+        subject?.applicationShouldTerminate(sender) ?? .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
