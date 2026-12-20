@@ -26,7 +26,7 @@ Local builds target the current CPU. The default installation directory is `~/Ap
 | `make preview MODE=locked` | Interactive menu with simulated data |
 | `make docs` | Render the README headers and menu previews |
 
-The standard tests use disposable preferences and do not install profiles, change login items or request video. Use an idle graphical session for menu tests, relaunch tests and previews. The test harness posts events only to its own process. The [workflow](../.github/workflows/checks.yml) runs tests on Apple Silicon and Intel, builds both slices and checks the published files. The desktop suite can be selected on a manual run.
+The standard tests use disposable preferences and do not install profiles, change login items or request video. Use an idle graphical session for menu tests, relaunch tests and previews. The test harness posts events only to its own process. The [workflow](../.github/workflows/checks.yml) runs tests on Apple Silicon and Intel, builds both slices and checks the published files. Select the desktop suite on a manual run to test menu clicks and relaunches. Only on GitHub-hosted virtual displays, the mouse tests also position the pointer over each icon. Local tests leave the pointer in place.
 
 Preview modes include `free`, `active`, `warning`, `unknown`, `checking`, `confirmed`, `visible`, `unverified`, `lost`, `pending`, `expired`, `removing`, `delayed`, `managed`, `login`, `authorizing`, `locked-id`, `searching`, `current`, `available`, `long`, `downloading`, `verifying`, `waiting`, `installing`, `offline`, `failed` and `recovery`.
 

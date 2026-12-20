@@ -46,7 +46,9 @@ jobs:
           make test-package
       - name: Menu events and disposable app upgrades
         if: github.event_name == 'workflow_dispatch' && inputs.desktop
-        run: make test-menu test-update
+        env:
+          SHUTTERKEY_TEST_DISPLAY: ${{ runner.environment }}
+        run: make -k test-menu test-update
 
   release:
     if: github.event_name == 'release'

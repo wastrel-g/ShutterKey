@@ -91,11 +91,28 @@ private final class MenuDriver: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    private func iconPoint(_ button: MenuButton) -> NSPoint {
+        button.convert(NSPoint(x: 24, y: button.bounds.midY), to: nil)
+    }
+
+    // On a dedicated virtual display AppKit also checks the pointer outside the event stream.
+    private func positionTestPointer(over button: MenuButton) {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["GITHUB_ACTIONS"] == "true", environment["SHUTTERKEY_TEST_DISPLAY"] == "github-hosted"
+        else { return }
+        guard let window = button.window, let primary = NSScreen.screens.first else { fail("Detached button") }
+        let point = window.convertPoint(toScreen: iconPoint(button))
+        let destination = CGPoint(x: point.x, y: primary.frame.maxY - point.y)
+        guard CGWarpMouseCursorPosition(destination) == .success else { fail("Cannot position the test pointer") }
+    }
+
     private func click(_ button: MenuButton) {
         guard let window = button.window, let content = window.contentView else { fail("Detached button") }
-        let point = button.convert(NSPoint(x: 24, y: button.bounds.midY), to: nil)
+        let point = iconPoint(button)
         let hit = content.hitTest(content.superview?.convert(point, from: nil) ?? point)
-        guard let hit, hit === button else { fail("The icon did not hit its button") }
+        guard hit === button else { fail("The icon did not hit its button") }
+        let pointer = button.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        print("Pointer inside button: \(button.bounds.contains(pointer)), enabled: \(button.isEnabled)")
         func event(_ type: NSEvent.EventType) -> NSEvent {
             NSEvent.mouseEvent(
                 with: type, location: point, modifierFlags: [],
@@ -120,6 +137,8 @@ private final class MenuDriver: NSObject, NSApplicationDelegate, NSMenuDelegate 
             initialCamera = camera
             initialSize = menu.size
             initialPosition = button.convert(.zero, to: nil)
+            if scenario == "mouse" { positionTestPointer(over: camera) }
+            if scenario == "update-mouse" { positionTestPointer(over: button) }
             return
         }
         guard initialWindow == window.windowNumber, button === initialButton, camera === initialCamera,
