@@ -6,6 +6,10 @@ final class CameraMonitor: NSObject {
     private let system = CMIOObjectID(kCMIOObjectSystemObject)
     private let preferences = UserDefaults(suiteName: CameraPolicy.domain)
     private let readPolicy: () -> CameraPolicy
+    private let resolveActivity: ([Bool?]?) -> CameraActivity
+    private let verify: @MainActor () async -> CameraVerification
+    private var observation: CameraState?
+    private var verification: Task<Void, Never>?
     private var followUp: Task<Void, Never>?
     private var devices: [CMIOObjectID]?
     private var observed = Set<CMIOObjectID>()
@@ -14,8 +18,14 @@ final class CameraMonitor: NSObject {
     private(set) var state = CameraState(policy: .unverified, activity: .unknown)
     var onChange: ((CameraState) -> Void)?
 
-    init(readPolicy: @escaping () -> CameraPolicy = CameraPolicy.read) {
+    init(
+        readPolicy: @escaping () -> CameraPolicy = CameraPolicy.read,
+        resolveActivity: @escaping ([Bool?]?) -> CameraActivity = CameraActivity.resolve,
+        verify: @escaping @MainActor () async -> CameraVerification = CameraVerification.check
+    ) {
         self.readPolicy = readPolicy
+        self.resolveActivity = resolveActivity
+        self.verify = verify
         super.init()
     }
 
@@ -36,6 +46,9 @@ final class CameraMonitor: NSObject {
     func stop() {
         guard started else { return }
         started = false
+        verification?.cancel()
+        verification = nil
+        observation = nil
         followUp?.cancel()
         followUp = nil
         preferences?.removeObserver(self, forKeyPath: CameraPolicy.key)
@@ -59,7 +72,7 @@ final class CameraMonitor: NSObject {
     func refreshAfterChange(delays: [Duration] = [.milliseconds(250), .milliseconds(750), .seconds(2), .seconds(4)]) {
         guard started else { return }
         followUp?.cancel()
-        refresh()
+        refresh(recheck: true)
         followUp = Task { [weak self] in
             for delay in delays {
                 do { try await Task.sleep(for: delay) } catch { return }
@@ -69,21 +82,60 @@ final class CameraMonitor: NSObject {
         }
     }
 
-    func refresh() {
+    func refresh(recheck: Bool = false) {
         guard started else { return }
         if !listening {
             var list = address(kCMIOHardwarePropertyDevices)
             listening = CMIOObjectAddPropertyListenerBlock(system, &list, .main, listListener) == noErr
         }
+        let previous = devices
         devices = readDevices()
         if let devices { updateSubscriptions(Set(devices)) }
-        sample()
+        sample(recheck: recheck, inventoryChanged: previous != devices)
     }
 
-    private func sample() {
+    func verifyRestriction() async -> Bool {
+        guard started else { return false }
+        refresh(recheck: true)
+        await verification?.value
+        return started && !Task.isCancelled && state.isBlocked && readPolicy() == .denied
+    }
+
+    private func sample(recheck: Bool = false, inventoryChanged: Bool = false) {
         guard started else { return }
-        let activity = CameraActivity.resolve(devices?.map { running($0) })
-        let next = CameraState(policy: readPolicy(), activity: activity)
+        let activity = resolveActivity(devices?.map { running($0) })
+        let current = CameraState(policy: readPolicy(), activity: activity)
+        let changed = observation != current || inventoryChanged
+        if changed {
+            verification?.cancel()
+            verification = nil
+            observation = current
+        }
+        guard current.policy == .denied, activity != .active else {
+            publish(current)
+            return
+        }
+        guard verification == nil, changed || recheck || !state.isBlocked else { return }
+        if changed { publish(CameraState(policy: .denied, activity: .checking)) }
+        verification = Task { [weak self, verify] in
+            let result = await verify()
+            guard !Task.isCancelled, let self, self.started else { return }
+            self.verification = nil
+            guard self.readPolicy() == .denied else {
+                self.refresh()
+                return
+            }
+            let activity: CameraActivity =
+                switch result {
+                case .hidden: .unavailable
+                case .visible: .idle
+                case .inconclusive: .unknown
+                }
+            self.publish(CameraState(policy: .denied, activity: activity))
+        }
+    }
+
+    private func publish(_ next: CameraState) {
         guard next != state else { return }
         state = next
         onChange?(state)

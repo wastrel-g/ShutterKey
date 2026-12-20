@@ -1,7 +1,7 @@
 import Foundation
 
 enum MenuAction: String {
-    case block, resumeInstall, reopenProfile, manage, login, approveLogin
+    case block, resumeInstall, reopenProfile, verify, manage, login, approveLogin
     case cameraSettings, screenTime, updates, quit, dismiss
 }
 
@@ -14,13 +14,16 @@ struct MenuState {
     var notice: String?
     var expectsRestriction = false
     var update: UpdateState = .idle
+    var allowsUnblock = true
 
     var restrictionLost: Bool {
         expectsRestriction && camera.policy == .unmanaged
     }
 
     var primary: MenuAction {
-        if camera.policy == .denied { return .manage }
+        if camera.policy == .denied {
+            return camera.isBlocked && allowsUnblock && !pending ? .manage : .verify
+        }
         return pending ? .resumeInstall : .block
     }
 
@@ -29,15 +32,14 @@ struct MenuState {
     }
 
     var shortcut: MenuAction? {
-        guard !busy, notice == nil, !combineSetup else { return nil }
-        if camera.isBlocked { return .manage }
-        guard camera.policy == .unmanaged else { return nil }
+        guard !busy, notice == nil, !combineSetup, camera.policy != .unverified else { return nil }
         return primary
     }
 
     var title: String {
         if camera.activity == .active { return localized("Камера используется", "Camera in use") }
         if camera.isBlocked { return localized("Камера заблокирована", "Camera blocked") }
+        if camera.activity == .checking { return camera.activity.description }
         if camera.policy == .denied { return localized("Блокировка не подтверждена", "Camera block unverified") }
         if pending { return localized("Ожидание установки", "Waiting for installation") }
         if restrictionLost { return localized("Системный запрет снят", "Camera restriction removed") }
@@ -49,9 +51,10 @@ struct MenuState {
         if busy { return localized("Подождите", "Please wait") }
         switch primary {
         case .manage:
-            return camera.isBlocked
-                ? localized("Снять блокировку", "Unblock camera")
-                : localized("Снять системный запрет", "Remove camera restriction")
+            return localized("Снять блокировку", "Unblock camera")
+        case .verify:
+            if camera.activity == .checking { return localized("Профиль установлен", "Profile installed") }
+            return localized("Проверить ещё раз", "Check again")
         case .resumeInstall:
             return localized("Дважды нажмите ShutterKey в «Загружено»", "Double-click ShutterKey in Downloaded")
         default:

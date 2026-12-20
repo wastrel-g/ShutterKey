@@ -26,13 +26,14 @@ private final class PreviewDriver: NSObject, NSApplicationDelegate, NSMenuDelega
         case "free", "pending", "lost": camera = .init(policy: .unmanaged, activity: .idle)
         case "busy": camera = .init(policy: .unmanaged, activity: .active)
         case "unverified": camera = .init(policy: .denied, activity: .unknown)
+        case "checking": camera = .init(policy: .denied, activity: .checking)
         default: camera = .init(policy: .denied, activity: .unavailable)
         }
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item = status
         panel.update(
             .init(
-                camera: camera, login: ["locked", "lost", "unverified"].contains(mode) ? .enabled : .off,
+                camera: camera, login: ["locked", "lost", "unverified", "checking"].contains(mode) ? .enabled : .off,
                 includeLogin: mode == "free", pending: mode == "pending", expectsRestriction: mode == "lost"))
         panel.menu.delegate = self
         status.button?.image = StatusMenu.powerImage(blocked: camera.isBlocked)

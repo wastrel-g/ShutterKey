@@ -65,16 +65,21 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
                 policy()
                 switching()
                 await delayedPolicy()
+                await staleCameraList()
+                await interruptedVerification()
+                await installationInOpenMenu()
                 try login()
                 try menu()
                 await authorization()
                 try profiles()
                 await removal()
-                let monitor = CameraMonitor()
+                let app = Bundle(path: CommandLine.arguments[1])!
+                let monitor = CameraMonitor(verify: { await CameraVerification.check(bundle: app) })
                 monitor.start()
                 monitor.start()
-                monitor.refresh()
+                let blocked = await monitor.verifyRestriction()
                 check(monitor.state.policy == CameraPolicy.read(), "live policy")
+                check(blocked == (CameraVerification.inspect() == .hidden), "fresh process agrees with live policy")
                 print("Local read-only check:", monitor.state.summary)
                 monitor.stop()
                 monitor.stop()
@@ -98,8 +103,9 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
         check(state.detail.contains(localized("Загружено", "Downloaded")), "point to the downloaded profile")
         check(state.shortcut == .resumeInstall, "resume without loading a second profile")
         state.camera.policy = .denied
-        check(state.camera.isBlocked && state.shortcut == .manage, "policy arrives after empty inventory")
+        check(state.camera.isBlocked && state.shortcut == .verify, "pending installation cannot trigger removal")
         state.pending = false
+        check(state.shortcut == .manage, "verified block can be lifted")
         state.busy = true
         check(state.shortcut == nil, "no interaction during approval")
         state.busy = false
@@ -111,7 +117,7 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
         state.camera.activity = .idle
         check(state.title == off, "device reappears after removal")
         state.camera.policy = .denied
-        check(state.shortcut == nil && !state.camera.isBlocked, "no shortcut while a restricted device is visible")
+        check(state.shortcut == .verify && !state.camera.isBlocked, "visible device only permits verification")
         state.camera.activity = .unavailable
         check(
             state.camera.isBlocked && state.title == localized("Камера заблокирована", "Camera blocked"),
@@ -126,7 +132,7 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
 
     private func delayedPolicy() async {
         var policy = CameraPolicy.unmanaged
-        let monitor = CameraMonitor { policy }
+        let monitor = CameraMonitor(readPolicy: { policy }, verify: { .hidden })
         monitor.start()
         check(monitor.state.policy == .unmanaged, "initial camera preference")
         await withCheckedContinuation { ready in
@@ -144,6 +150,130 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
         policy = .unmanaged
         await Task.yield()
         check(monitor.state.policy == .denied, "ignore a scheduled refresh after stop")
+    }
+
+    private func staleCameraList() async {
+        var policy = CameraPolicy.unmanaged
+        var activity = CameraActivity.idle
+        @MainActor final class Probe {
+            var answer = CameraVerification.hidden
+            var calls = 0
+        }
+        let probe = Probe()
+        let monitor = CameraMonitor(
+            readPolicy: { policy }, resolveActivity: { _ in activity },
+            verify: {
+                probe.calls += 1
+                return probe.answer
+            })
+        monitor.start()
+        defer { monitor.stop() }
+        check(monitor.state.policy == .unmanaged && probe.calls == 0, "no child process while unrestricted")
+        policy = .denied
+        await withCheckedContinuation { ready in
+            monitor.onChange = { state in
+                guard state.activity != .checking else { return }
+                monitor.onChange = nil
+                ready.resume()
+            }
+            monitor.refresh()
+            let pending = MenuState(camera: monitor.state, login: .enabled)
+            check(pending.camera.activity == .checking, "installation starts verification automatically")
+            check(pending.primary == .verify && pending.shortcut == .verify, "checking cannot prompt for removal")
+        }
+        check(monitor.state.isBlocked, "confirm the new restriction without another click")
+        for _ in 0..<4 { monitor.refresh() }
+        check(monitor.state.isBlocked && probe.calls == 1, "stale readings cannot reverse a confirmed block")
+        let openMenu = MenuState(camera: monitor.state, login: .enabled, allowsUnblock: false)
+        check(openMenu.primary == .verify && openMenu.shortcut == .verify, "do not change an open button to removal")
+        probe.answer = .visible
+        check(await !monitor.verifyRestriction(), "a fresh visible device prevents confirmation")
+        check(monitor.state.activity == .idle, "visible camera stays unverified")
+        probe.answer = .inconclusive
+        activity = .unavailable
+        check(await !monitor.verifyRestriction(), "an old empty inventory cannot confirm an unreadable result")
+        check(monitor.state.activity == .unknown, "failed probe has no authority")
+        probe.answer = .hidden
+        activity = .active
+        check(await !monitor.verifyRestriction(), "active capture wins over an empty inventory")
+        check(monitor.state.activity == .active, "activity is visible")
+        policy = .unmanaged
+        activity = .unavailable
+        check(await !monitor.verifyRestriction(), "removal wins over a stale empty list")
+        check(monitor.state.policy == .unmanaged, "unrestricted after removal")
+        policy = .denied
+        check(await monitor.verifyRestriction(), "verify again on reinstall")
+        monitor.stop()
+        check(await !monitor.verifyRestriction(), "a stopped monitor cannot approve removal")
+    }
+
+    private func interruptedVerification() async {
+        var policy = CameraPolicy.denied
+        var pending: CheckedContinuation<CameraVerification, Never>?
+        let monitor = CameraMonitor(
+            readPolicy: { policy }, resolveActivity: { _ in .idle },
+            verify: { await withCheckedContinuation { pending = $0 } })
+        monitor.start()
+        defer { monitor.stop() }
+        let checking = Task { await monitor.verifyRestriction() }
+        while pending == nil { await Task.yield() }
+        policy = .unmanaged
+        monitor.refresh()
+        pending?.resume(returning: .hidden)
+        check(await !checking.value && monitor.state.policy == .unmanaged, "ignore a stale process response")
+    }
+
+    private func installationInOpenMenu() async {
+        let domain = "ShutterKeyTests." + UUID().uuidString
+        let preferences = UserDefaults(suiteName: domain)!
+        defer { preferences.removePersistentDomain(forName: domain) }
+        preferences.set(true, forKey: "loginConfigured")
+        let app = Bundle(path: CommandLine.arguments[1])!
+        let panel = StatusMenu(bundle: app)
+        let menu = panel.menu
+        var prompts = 0
+        let gate = OwnerGate { _ in
+            prompts += 1
+            return .cancelled
+        }
+        var policy = CameraPolicy.unmanaged
+        let liveRestriction = CameraPolicy.read() == .denied
+        let monitor = CameraMonitor(
+            readPolicy: { policy }, resolveActivity: { _ in .idle },
+            verify: { liveRestriction ? await CameraVerification.check(bundle: app) : .hidden })
+        let delegate = AppDelegate(gate: gate, camera: monitor, controls: panel, preferences: preferences)
+        func action() -> String? { menu.items.first?.identifier?.rawValue }
+        monitor.start()
+        defer { monitor.stop() }
+        delegate.menuNeedsUpdate(menu)
+        delegate.menuWillOpen(menu)
+        check(action() == "block", "start with a camera visible in the menu process")
+        let staleHeader = menu.items[0].view as! NSButton
+        policy = .denied
+        monitor.refreshAfterChange()
+        check(action() == "verify", "a newly installed restriction can only be checked")
+        staleHeader.performClick(nil)
+        (menu.items[0].view as! NSButton).performClick(nil)
+        menu.performActionForItem(at: 0)
+        check(panel.onShortcut?() == true, "quick action while checking")
+        let verified = await monitor.verifyRestriction()
+        if !liveRestriction || CameraVerification.inspect() == .hidden {
+            check(verified, "confirm an installed profile with a stale camera list in the menu process")
+        }
+        check(action() == "verify", "the open menu remains safe when the result arrives")
+        check(prompts == 0 && !gate.busy, "no authentication while confirming a new installation")
+        check(preferences.bool(forKey: "expectsRestriction"), "track the installed restriction")
+        delegate.menuDidClose(menu)
+        delegate.menuNeedsUpdate(menu)
+        delegate.menuWillOpen(menu)
+        check(action() == (verified ? "manage" : "verify"), "only a reopened, verified menu offers removal")
+        if verified {
+            check(menu.items[0].title == localized("Камера заблокирована", "Camera blocked"), "confirmed title")
+        }
+        policy = .unmanaged
+        monitor.refresh()
+        check(action() == "block" && prompts == 0, "external change clears the removal route")
+        delegate.menuDidClose(menu)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -239,11 +369,14 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
         history.camera = .init(policy: .denied, activity: .unavailable)
         check(history.camera.isBlocked, "cleared preferences cannot remove system protection")
         for policy in [CameraPolicy.denied, .unmanaged, .unverified] {
-            for activity in [CameraActivity.idle, .active, .unavailable, .unknown] {
+            for activity in [CameraActivity.idle, .active, .unavailable, .unknown, .checking] {
                 let state = CameraState(policy: policy, activity: activity)
                 check(state.isBlocked == (policy == .denied && activity == .unavailable), "no false lock")
                 let menu = MenuState(camera: state, login: .off, includeLogin: true, pending: true)
-                check(menu.primary == (policy == .denied ? .manage : .resumeInstall), "pending priority")
+                check(menu.primary == (policy == .denied ? .verify : .resumeInstall), "pending priority")
+                let ready = MenuState(camera: state, login: .enabled)
+                check((ready.primary == .manage) == state.isBlocked, "only a verified block can be removed")
+                check((ready.shortcut == .manage) == state.isBlocked, "shortcut follows the same rule")
                 check(
                     menu.title.contains(localized("заблокирована", "blocked")) == state.isBlocked,
                     "visible title must match")
@@ -460,7 +593,7 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
         }
         func attempt() async -> RemovalResult {
             await ProfileRemoval.remove(
-                gate: gate, policy: { active },
+                gate: gate, isVerified: { true }, policy: { active },
                 inspect: {
                     inspections += 1
                     return recognized
@@ -490,7 +623,7 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
         check(requests == 7 && inspections == 5, "fresh approval for every request")
         active = .denied
         let stale = await ProfileRemoval.remove(
-            gate: gate, policy: { active },
+            gate: gate, isVerified: { true }, policy: { active },
             inspect: {
                 active = .unmanaged
                 return .current
@@ -502,7 +635,7 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
         check(stale == .cancelled && operations == 4, "policy changed during inspection")
         let interrupted = Task {
             await ProfileRemoval.remove(
-                gate: gate, policy: { .denied },
+                gate: gate, isVerified: { true }, policy: { .denied },
                 inspect: {
                     withUnsafeCurrentTask { $0?.cancel() }
                     return .current
@@ -514,13 +647,13 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
         }
         check(await interrupted.value == .cancelled && operations == 4, "cancellation during inspection")
         let stillDenied = await ProfileRemoval.remove(
-            gate: gate, policy: { .denied },
+            gate: gate, isVerified: { true }, policy: { .denied },
             inspect: {
                 .current
             }, perform: { _ in .removed })
         check(stillDenied == .stillRestricted, "command success cannot override a remaining system restriction")
         let busy = await ProfileRemoval.remove(
-            gate: OwnerGate { _ in .busy }, policy: { .denied },
+            gate: OwnerGate { _ in .busy }, isVerified: { true }, policy: { .denied },
             inspect: {
                 inspections += 1
                 return .current
@@ -530,6 +663,26 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
                 return .removed
             })
         check(busy == .cancelled && operations == 4 && inspections == 5, "no second request during approval")
+        let before = requests
+        let unverified = await ProfileRemoval.remove(
+            gate: gate, isVerified: { false }, policy: { .denied }, inspect: { .current },
+            perform: { _ in
+                operations += 1
+                return .removed
+            })
+        check(unverified == .cancelled && requests == before && operations == 4, "no prompt on unconfirmed block")
+        var verified = true
+        let changed = await ProfileRemoval.remove(
+            gate: gate, isVerified: { verified }, policy: { .denied },
+            inspect: {
+                verified = false
+                return .current
+            },
+            perform: { _ in
+                operations += 1
+                return .removed
+            })
+        check(changed == .cancelled && operations == 4, "verification lost before removal")
     }
 
     private func menu() throws {
@@ -589,6 +742,17 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
         check(menu.size.width < 380 && menu.size.height < 270, "pending instruction fits the menu")
         (menu.items[0].view as! NSButton).performClick(nil)
         check(actions.last == .resumeInstall, "continue after partial installation")
+        for activity in [CameraActivity.idle, .unknown, .checking, .active, .unavailable] {
+            let state = MenuState(
+                camera: .init(policy: .denied, activity: activity), login: .enabled,
+                allowsUnblock: activity != .unavailable)
+            panel.update(state)
+            check(!menu.items.contains { $0.identifier?.rawValue == "manage" }, "verification has no remove item")
+            (menu.items[0].view as! NSButton).performClick(nil)
+            check(actions.last == .verify, "top row can only retry")
+            menu.performActionForItem(at: 0)
+            check(actions.last == .verify, "Return can only retry")
+        }
         for state in [UpdateState.idle, .checking, .current, .failed, .available(ReleaseVersion("1.2.3")!)] {
             panel.update(.init(camera: camera, login: .enabled, update: state))
             let item = menu.items.first { $0.identifier?.rawValue == "updates" }!

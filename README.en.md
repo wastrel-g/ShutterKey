@@ -28,7 +28,9 @@ ShutterKey uses a configuration profile to block camera access for all users on 
 
 1. Open [ShutterKey.dmg](https://github.com/wastrel-g/ShutterKey/releases/latest/download/ShutterKey.dmg), drag ShutterKey into Applications, then launch it from there.
 2. End any video calls. Click the red ring in the menu bar, then the camera icon. You can also click the text in the top row or press Return.
-3. ShutterKey opens System Settings. Double-click **ShutterKey** under Downloaded. Review the single camera restriction and [install the profile](https://support.apple.com/guide/mac-help/mh35561/mac) with administrator approval. Wait for the ⏻ icon.
+3. ShutterKey opens System Settings. Double-click **ShutterKey** under Downloaded. Review the single camera restriction and [install the profile](https://support.apple.com/guide/mac-help/mh35561/mac) with administrator approval.
+
+**Installing the profile turns on the camera block.** Wait for the ⏻ icon. No additional click is needed.
 
 The app is ad hoc signed and has not been notarized by Apple. Gatekeeper may block the first launch. Read [Apple's guidance](https://support.apple.com/102445) or [build from source](Docs/Development.md).
 
@@ -38,8 +40,10 @@ After setup, right-click or **Option-click (⌥)** the menu bar icon to run the 
 
 | Icon | Status |
 | --- | --- |
-| ⏻ | macOS enforces the camera restriction and reports no video devices. Click the blue camera to unblock access. |
+| ⏻ | macOS enforces the camera restriction and reports no video devices. To restore access, open the menu and choose Unblock Camera. |
 | Red ring | The camera block is off or unverified. Open the menu for details. |
+
+After installation, ShutterKey checks the device list in a separate process. If the check fails, choose **Check again**. This keeps the profile in place and never asks for a password.
 
 If you close System Settings before installing, click the top row to return. If the profile has disappeared from Downloaded, choose **Open Profile Again**.
 

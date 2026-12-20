@@ -3,10 +3,10 @@ import ServiceManagement
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let camera = CameraMonitor()
+    private let camera: CameraMonitor
     private let gate: OwnerGate
-    private let preferences = UserDefaults.standard
-    private let controls = StatusMenu()
+    private let preferences: UserDefaults
+    private let controls: StatusMenu
     private var expectsRestriction: Bool {
         get { preferences.bool(forKey: "expectsRestriction") }
         set {
@@ -21,16 +21,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var approvedQuit = false
     private var notice: String?
     private var tracking = false
+    private var openedBlocked = false
     private var update: UpdateState = .idle
 
-    init(gate: OwnerGate = OwnerGate()) {
+    init(
+        gate: OwnerGate = OwnerGate(), camera: CameraMonitor = CameraMonitor(),
+        controls: StatusMenu = StatusMenu(), preferences: UserDefaults = .standard
+    ) {
         self.gate = gate
+        self.camera = camera
+        self.controls = controls
+        self.preferences = preferences
         super.init()
-    }
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        self.item = item
         controls.menu.delegate = self
         controls.onAction = { [weak self] action in self?.perform(action) }
         controls.onShortcut = { [weak self] in
@@ -41,8 +43,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.perform(action)
             return true
         }
-        controls.attach(to: item)
         camera.onChange = { [weak self] value in self?.receive(value) }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.item = item
+        controls.attach(to: item)
         camera.start()
         receive(camera.state)
 
@@ -69,14 +76,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             camera: camera.state, login: .current,
             includeLogin: !preferences.bool(forKey: "loginConfigured"),
             pending: (pendingUntil ?? .distantPast) > Date(), busy: busy, notice: notice,
-            expectsRestriction: expectsRestriction, update: update)
+            expectsRestriction: expectsRestriction, update: update,
+            allowsUnblock: !tracking || openedBlocked)
     }
 
     private func receive(_ value: CameraState) {
+        if !value.isBlocked { openedBlocked = false }
         if value.policy == .denied {
             pendingUntil = nil
             expectsRestriction = true
         }
+        if tracking { controls.update(state) }
         guard let button = item?.button else { return }
         button.image = StatusMenu.powerImage(blocked: value.isBlocked)
         let warning =
@@ -88,7 +98,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             + localized(
                 "Правый клик или ⌥ + клик для быстрого доступа", "Right-click or ⌥-click for quick access")
         button.setAccessibilityLabel(label)
-        if tracking { controls.update(state) }
     }
 
     @objc private func appDeactivated(_ notification: Notification) {
@@ -112,7 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard !tracking else { return }
-        camera.refresh()
+        camera.refresh(recheck: true)
         if LoginState.current == .enabled && !preferences.bool(forKey: "loginConfigured") {
             preferences.set(true, forKey: "loginConfigured")
         }
@@ -120,12 +129,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        // A button under the pointer must never turn into an unblock action.
+        openedBlocked = camera.state.isBlocked
         tracking = true
         if !preferences.bool(forKey: "shownMenu") { preferences.set(true, forKey: "shownMenu") }
     }
 
     func menuDidClose(_ menu: NSMenu) {
         tracking = false
+        openedBlocked = false
         item?.menu = nil
         if update == .current { update = .idle }
     }
@@ -147,8 +159,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             beginInstall()
         case .resumeInstall:
             if current.camera.policy == .denied { showMenu() } else { open(.profiles) }
+        case .verify:
+            camera.refreshAfterChange()
         case .manage:
-            guard current.camera.policy == .denied else {
+            guard current.primary == .manage else {
                 showMenu()
                 return
             }
@@ -194,7 +208,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func removeRestriction() {
         busy = true
         Task {
-            let result = await ProfileRemoval.remove(gate: gate)
+            guard await camera.verifyRestriction() else {
+                busy = false
+                showMenu()
+                return
+            }
+            let result = await ProfileRemoval.remove(gate: gate, isVerified: { self.camera.state.isBlocked })
             if result == .removed { expectsRestriction = false }
             busy = false
             camera.refreshAfterChange()

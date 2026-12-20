@@ -91,18 +91,20 @@ enum RemovalResult: Equatable {
 enum ProfileRemoval {
     static func remove(
         gate: OwnerGate,
+        isVerified: @MainActor () -> Bool,
         policy: @MainActor () -> CameraPolicy = CameraPolicy.read,
         inspect: @MainActor () async -> CameraProfile? = CameraProfile.installed,
         perform: @MainActor (CameraProfile) -> RemovalResult = runApprovedCommand
     ) async -> RemovalResult {
-        guard !Task.isCancelled, policy() == .denied else { return .cancelled }
+        guard !Task.isCancelled, isVerified(), policy() == .denied else { return .cancelled }
         switch await gate.request(.manageRestriction) {
         case .cancelled, .busy: return .cancelled
         case .failed: return .authenticationFailed
         case .granted: break
         }
+        guard !Task.isCancelled, isVerified(), policy() == .denied else { return .cancelled }
         guard let profile = await inspect() else { return .useSettings }
-        guard !Task.isCancelled, policy() == .denied else { return .cancelled }
+        guard !Task.isCancelled, isVerified(), policy() == .denied else { return .cancelled }
         let result = perform(profile)
         guard result == .removed else { return result }
         // Profile removal can finish before preferences update.

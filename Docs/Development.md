@@ -18,12 +18,18 @@ Local builds target the current CPU. The default installation directory is `~/Ap
 | --- | --- |
 | `make test` | Both languages, menu actions, authentication, cancellation, profile validation, release metadata and signature checks on temporary copies |
 | `make lint` | Swift formatting and lint rules |
-| `make preview MODE=locked` | Interactive menu with no active commands. Other modes are `free`, `pending`, `busy`, `lost` and `unverified` |
+| `make preview MODE=locked` | Interactive menu with no active commands. Other modes are `free`, `pending`, `busy`, `lost`, `checking` and `unverified` |
 | `make docs` | Render the README headers and menu previews |
 | `make check-camera` | Check an existing restriction with a separate AVFoundation, Core Media I/O and WebKit client |
 | `make check-release` | Compare the local version with the latest public GitHub release |
 
 The default tests use simulated authentication and profile removal. They do not install profiles, change login items or request video access. The optional camera check requires a managed camera restriction. It requests video from a local page without recording. It exits with 0 when the tested clients see no camera or stream, 1 when a device or stream is available and 2 when the check is inconclusive.
+
+## Profile changes
+
+Core Media I/O can keep reporting devices that were visible when a process started. When macOS enforces the restriction, ShutterKey invokes its own executable with `--verify-camera` to read the current policy and device count before starting AppKit. The process opens no capture session. A missing result, a timeout or a visible device leaves the block unconfirmed.
+
+The menu tests simulate installation while the original process still sees an idle camera. On a restricted Mac they also run the bundled executable against the actual policy. The open menu must offer only a status check until it is reopened with a confirmed block.
 
 ## Distribution
 

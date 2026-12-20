@@ -220,7 +220,7 @@ private final class CameraButton: NSButton {
         setButtonType(.momentaryChange)
         let warning =
             state.camera.activity == .active || state.restrictionLost
-            || (state.camera.policy == .denied && !state.camera.isBlocked)
+            || (state.camera.policy == .denied && !state.camera.isBlocked && state.camera.activity != .checking)
         let blocked = state.camera.isBlocked
         let camera = NSImageView(frame: NSRect(x: 10, y: 8, width: 38, height: 38))
         let color: NSColor = warning ? .systemOrange : (blocked ? .systemBlue : .systemGray)

@@ -32,6 +32,7 @@ enum CameraActivity: Equatable {
     case active
     case unavailable
     case unknown
+    case checking
 
     static func resolve(_ observations: [Bool?]?) -> Self {
         guard let observations else { return .unknown }
@@ -46,6 +47,7 @@ enum CameraActivity: Equatable {
         case .idle: localized("Камера не используется", "Camera idle")
         case .active: localized("Камера используется", "Camera in use")
         case .unavailable, .unknown: localized("Активность камеры неизвестна", "Camera activity unknown")
+        case .checking: localized("Проверяем блокировку", "Checking camera block")
         }
     }
 }
@@ -63,6 +65,7 @@ struct CameraState: Equatable {
             localized("Установлен запрет, но камера видна системе", "Camera still visible despite the restriction")
         case (.denied, .unknown):
             localized("Не удалось проверить действие запрета", "Could not verify the camera restriction")
+        case (.denied, .checking): activity.description
         case (.denied, .unavailable): localized("macOS запрещает доступ к камере", "macOS blocks camera access")
         case (.unverified, _): localized("Запрет не подтверждён. ", "Restriction unverified. ") + activity.description
         case (.unmanaged, _): localized("Общего запрета нет. ", "No camera restriction. ") + activity.description
