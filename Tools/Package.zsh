@@ -28,6 +28,22 @@ function finder_layout() {
     PYTHONPATH="$stage/modules" python3 -B -s Tools/InstallerLayout.py "$volume" "$stage/layout.json" "$@"
 }
 
+function notarize_artifact() {
+    /usr/bin/xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait \
+        --output-format plist > "$stage/notary.plist"
+    [[ $(/usr/bin/plutil -extract status raw "$stage/notary.plist") == Accepted ]] || {
+        print -u2 "Apple did not accept the submitted artifact."
+        return 1
+    }
+    /usr/bin/xcrun stapler staple "$2"
+    /usr/bin/xcrun stapler validate "$2"
+}
+
+if [[ "$NOTARIZE" == 1 && ( "$signing_identity" == "-" || -z "$NOTARY_PROFILE" ) ]]; then
+    print -u2 "Developer ID Application and a notarytool keychain profile are required."
+    exit 1
+fi
+
 /bin/mkdir -p "$contents/MacOS" "$contents/Resources" "$volume" "$build/dist"
 /bin/cp Resources/Info.plist "$contents/"
 /bin/cp "$build/ShutterKey.icns" Resources/ShutterKey-Camera{,-en}.mobileconfig "$contents/Resources/"
@@ -45,6 +61,14 @@ fi
 /usr/bin/codesign --force --options runtime "$time_option" --sign "$signing_identity" "$app"
 /usr/bin/codesign --verify --strict --all-architectures "$app"
 "$build/tests" "$app"
+if [[ "$NOTARIZE" == 1 ]]; then
+    /usr/bin/codesign --verify --strict --all-architectures \
+        -R 'anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$app"
+    /usr/bin/ditto -c -k --keepParent "$app" "$stage/submission.zip"
+    notarize_artifact "$stage/submission.zip" "$app"
+    /usr/bin/syspolicy_check distribution "$app"
+    /usr/sbin/spctl --assess --type execute "$app"
+fi
 /usr/bin/ditto -c -k --norsrc --keepParent "$app" "$stage/ShutterKey.zip"
 /usr/bin/ditto -x -k "$stage/ShutterKey.zip" "$stage/unpacked"
 verify_app_copy "$stage/unpacked/ShutterKey.app"
@@ -67,6 +91,10 @@ mounted=0
 /usr/bin/hdiutil convert -quiet "$stage/canvas.dmg" -format UDZO -o "$stage/$name"
 if [[ "$signing_identity" != "-" ]]; then
     /usr/bin/codesign --timestamp --sign "$signing_identity" "$stage/$name"
+fi
+if [[ "$NOTARIZE" == 1 ]]; then
+    notarize_artifact "$stage/$name" "$stage/$name"
+    /usr/sbin/spctl --assess --type open --context context:primary-signature "$stage/$name"
 fi
 /usr/bin/hdiutil verify -quiet "$stage/$name"
 /usr/bin/hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$volume" "$stage/$name"

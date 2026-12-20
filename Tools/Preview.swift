@@ -3,7 +3,7 @@ import AppKit
 @main
 struct Preview {
     @MainActor static func main() {
-        let app = NSApplication.shared
+        let app = MenuApplication.shared
         let driver = PreviewDriver()
         app.delegate = driver
         app.setActivationPolicy(.accessory)
@@ -13,43 +13,73 @@ struct Preview {
 
 @MainActor
 private final class PreviewDriver: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let panel = StatusMenu(
-        bundle: Bundle(
-            url: Bundle.main.bundleURL
-                .appendingPathComponent("ShutterKey.app")) ?? .main)
+    private let bundle = Bundle(url: Bundle.main.bundleURL.appendingPathComponent("ShutterKey.app"))!
+    private lazy var panel = StatusMenu(bundle: bundle)
     private var item: NSStatusItem?
     private let mode = CommandLine.arguments.dropFirst().first ?? "locked"
+    private let output = ProcessInfo.processInfo.environment["PREVIEW_OUTPUT"]
+    private var exported = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let camera: CameraState
         switch mode {
-        case "free", "pending", "lost": camera = .init(policy: .unmanaged, activity: .idle)
-        case "busy": camera = .init(policy: .unmanaged, activity: .active)
+        case "free", "pending", "expired", "lost", "login", "error": camera = .init(policy: .unmanaged, activity: .idle)
+        case "active": camera = .init(policy: .unmanaged, activity: .active)
+        case "warning": camera = .init(policy: .denied, activity: .active)
+        case "visible": camera = .init(policy: .denied, activity: .idle)
+        case "unknown": camera = .init(policy: .unverified, activity: .unknown)
         case "unverified": camera = .init(policy: .denied, activity: .unknown)
         case "checking": camera = .init(policy: .denied, activity: .checking)
         default: camera = .init(policy: .denied, activity: .unavailable)
         }
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item = status
-        let version = ReleaseVersion("0.5.3")!
-        let newer = UpdateRelease(version: ReleaseVersion("0.5.4")!, size: 1, sha256: Data())
+        guard let current = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+            let version = ReleaseVersion(current)
+        else { exit(2) }
+        let next = ReleaseVersion("999999.999999.999999")!
+        let newer = UpdateRelease(version: mode == "long" ? next : (version.nextPatch ?? next), size: 1, sha256: Data())
         let update: UpdateState
         switch mode {
         case "searching": update = .checking
         case "current": update = .current(version)
-        case "available": update = .available(newer)
+        case "available", "long": update = .available(newer)
+        case "verifying": update = .verifying
+        case "waiting": update = .waiting
+        case "failed": update = .failed(.location)
+        case "recovery": update = .failed(.recovery)
         case "downloading": update = .downloading(64)
         case "installing": update = .installing
         case "offline": update = .failed(.network)
         default: update = .idle
         }
-        panel.update(
-            .init(
-                camera: camera, login: ["free", "pending", "busy"].contains(mode) ? .off : .enabled,
-                includeLogin: mode == "free", pending: mode == "pending", expectsRestriction: mode == "lost",
-                update: update, automaticUpdates: mode == "downloading"))
+        let source: ProfileSource =
+            switch mode {
+            case "managed": .managed
+            case "external": .external
+            case "conflict": .conflict
+            case "unreadable": .unreadable
+            default: .owned(.current)
+            }
+        let progress: ProfileSession.Progress =
+            switch mode {
+            case "pending": .waiting
+            case "expired": .expired
+            case "removing": .removing
+            case "delayed": .delayed
+            default: .idle
+            }
+        let state = MenuState(
+            camera: camera, login: mode == "login" ? .needsApproval : (camera.policy == .unmanaged ? .off : .enabled),
+            source: source, progress: progress, authorizing: mode == "authorizing",
+            notice: mode == "error"
+                ? SystemActionError.profileHandler.errorDescription
+                : (mode == "locked-id" ? Approval.locked.message : nil),
+            expectsRestriction: mode == "lost", update: update, automaticUpdates: mode == "downloading",
+            allowsUnblock: mode != "confirmed", canRestore: mode == "recovery")
+        panel.update(state)
         panel.menu.delegate = self
-        status.button?.image = StatusMenu.powerImage(blocked: camera.isBlocked)
+        status.button?.image = StatusMenu.statusImage(state.indicator)
         panel.attach(to: status)
         switch ProcessInfo.processInfo.environment["PREVIEW_THEME"] {
         case "light": panel.menu.appearance = NSAppearance(named: .aqua)
@@ -57,14 +87,24 @@ private final class PreviewDriver: NSObject, NSApplicationDelegate, NSMenuDelega
         default: break
         }
         DispatchQueue.main.async {
-            status.button?.performClick(nil)
+            if self.output != nil, let frame = NSScreen.main?.visibleFrame {
+                let width = self.panel.menu.size.width
+                let x = NSEvent.mouseLocation.x < frame.midX ? frame.maxX - width - 32 : frame.minX + 32
+                self.panel.menu.popUp(positioning: nil, at: .init(x: x, y: frame.maxY - 36), in: nil)
+            } else {
+                status.button?.performClick(nil)
+            }
         }
+    }
+
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        panel.highlight(item)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         print("menu open", menu.size, menu.items.last?.title ?? "")
         fflush(nil)
-        if let location = ProcessInfo.processInfo.environment["PREVIEW_OUTPUT"] {
+        if let location = output {
             let timer = Timer(timeInterval: 0.4, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated { self?.export(to: location) }
             }
@@ -73,16 +113,17 @@ private final class PreviewDriver: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     private func export(to location: String) {
-        guard let view = panel.menu.items.first?.view?.window?.contentView,
+        guard panel.menu.highlightedItem == nil, let view = panel.menu.items.first?.view?.window?.contentView,
             let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
         else {
-            print("No window for menu view")
+            print("Menu was interrupted or a row was highlighted.")
             panel.menu.cancelTracking()
             return
         }
         view.cacheDisplay(in: view.bounds, to: rep)
         do {
             try exportMenu(rep, appearance: view.effectiveAppearance, to: URL(fileURLWithPath: location))
+            exported = true
         } catch {
             print(error.localizedDescription)
             exit(1)
@@ -124,6 +165,7 @@ private final class PreviewDriver: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        if output != nil && !exported { exit(1) }
         item?.menu = nil
         print("menu closed")
         DispatchQueue.main.async { NSApp.terminate(nil) }

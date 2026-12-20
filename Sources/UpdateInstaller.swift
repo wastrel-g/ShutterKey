@@ -1,125 +1,159 @@
 import AppKit
 import Darwin
+import Security
 
 enum UpdateInstaller {
-    typealias Relaunch = @MainActor (URL, Bool) async throws -> Void
-
-    private struct App: Equatable {
-        let identifier: String
-        let version: ReleaseVersion
-        let build: Int
-
-        init(_ url: URL) throws {
-            let info = url.appendingPathComponent("Contents/Info.plist")
-            guard let data = try? Data(contentsOf: info),
-                let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-                let identifier = values["CFBundleIdentifier"] as? String,
-                let text = values["CFBundleShortVersionString"] as? String, let version = ReleaseVersion(text),
-                let number = values["CFBundleVersion"] as? String, let build = Int(number), build > 0,
-                values["CFBundleExecutable"] as? String == "ShutterKey",
-                values["CFBundlePackageType"] as? String == "APPL",
-                values["LSUIElement"] as? Bool == true
-            else { throw UpdateFailure.integrity }
-            if let minimum = values["LSMinimumSystemVersion"] as? String {
-                let parts = minimum.split(separator: ".", omittingEmptySubsequences: false)
-                let fields = parts.compactMap { Int($0) }
-                guard let major = fields.first, fields.count == parts.count, fields.count <= 3,
-                    fields.allSatisfy({ $0 >= 0 })
-                else { throw UpdateFailure.incompatible }
-                let required = OperatingSystemVersion(
-                    majorVersion: major, minorVersion: fields.dropFirst().first ?? 0,
-                    patchVersion: fields.dropFirst(2).first ?? 0)
-                guard ProcessInfo.processInfo.isOperatingSystemAtLeast(required) else {
-                    throw UpdateFailure.incompatible
-                }
-            }
-            self.identifier = identifier
-            self.version = version
-            self.build = build
-        }
+    enum Recovery: Equatable {
+        case available, conflict
     }
 
-    private static func run(_ path: String, _ arguments: [String]) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = arguments
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationReason == .exit, process.terminationStatus == 0 else { throw UpdateFailure.integrity }
+    private static func run(_ path: String, _ arguments: [String], until deadline: ContinuousClock.Instant) async throws
+    {
+        do {
+            let result = try await BoundedProcess.run(URL(fileURLWithPath: path), arguments, until: deadline)
+            guard result.status == 0 else { throw UpdateFailure.integrity }
+        } catch BoundedProcess.Failure.timeout {
+            throw UpdateFailure.timeout
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch { throw UpdateFailure.integrity }
     }
 
-    private static func verify(_ bundle: URL) throws {
-        try run("/usr/bin/codesign", ["--verify", "--strict", "--all-architectures", bundle.path])
+    private static func verify(_ bundle: URL, until deadline: ContinuousClock.Instant) async throws {
+        try await run(
+            "/usr/bin/codesign", ["--verify", "--strict", "--all-architectures", bundle.path], until: deadline)
+    }
+
+    private static func team(_ bundle: URL) throws -> String? {
+        var code: SecStaticCode?
+        var attributes: CFDictionary?
+        guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == errSecSuccess, let code,
+            SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &attributes)
+                == errSecSuccess,
+            let values = attributes as? [String: Any]
+        else { throw UpdateFailure.integrity }
+        return values[kSecCodeInfoTeamIdentifier as String] as? String
     }
 
     static func install(
         _ release: UpdateRelease, archive: Data, current: ReleaseVersion, automatic: Bool,
-        at target: URL = Bundle.main.bundleURL, launch: Relaunch = relaunch
+        at target: URL = Bundle.main.bundleURL, timeout: Duration = .seconds(45),
+        launchTimeout: Duration = .seconds(15)
     ) async throws {
+        let deadline = ContinuousClock.now + timeout
+        try Task.checkCancellation()
+        guard deadline > .now else { throw UpdateFailure.timeout }
         try release.verifyArchive(archive)
         let fm = FileManager.default
-        let original = try App(target)
-        guard release.version > current, original.version == current else { throw UpdateFailure.integrity }
         guard target.pathExtension == "app", !target.pathComponents.contains("AppTranslocation"),
-            (try target.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink == false,
-            fm.isWritableFile(atPath: target.deletingLastPathComponent().path),
-            let folder = try? fm.url(
-                for: .itemReplacementDirectory, in: .userDomainMask,
-                appropriateFor: target, create: true)
+            fm.isWritableFile(atPath: target.deletingLastPathComponent().path)
         else { throw UpdateFailure.location }
-        var keepBackup = false
-        defer { if !keepBackup { try? fm.removeItem(at: folder) } }
-        let zip = folder.appendingPathComponent("ShutterKey.zip")
-        let unpacked = folder.appendingPathComponent("unpacked", isDirectory: true)
-        let candidate = unpacked.appendingPathComponent("ShutterKey.app", isDirectory: true)
+        let lock = try InstallationLock(target)
+        defer { withExtendedLifetime(lock) {} }
+        let files = UpdateFiles(target)
+        guard !files.hasJournal else { throw UpdateFailure.recovery }
+        let original = try ReleaseApp(target)
+        guard release.version > current, original.version == current,
+            original.identity.identifier == Bundle.main.bundleIdentifier
+        else { throw UpdateFailure.integrity }
+        try await verify(target, until: deadline)
+        let token = UUID()
+        try files.create(token)
+        defer { files.discardUncommitted(token) }
+        let stage = files.directory(token)
+        let candidate = files.candidate(token)
+        let zip = stage.appendingPathComponent("ShutterKey.zip")
         try archive.write(to: zip, options: .withoutOverwriting)
-        try run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path])
-        guard try fm.contentsOfDirectory(atPath: unpacked.path) == ["ShutterKey.app"],
-            try candidate.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false
-        else { throw UpdateFailure.integrity }
-        let next = try App(candidate)
-        guard next.identifier == original.identifier,
-            next.version == release.version, next.build > original.build
-        else { throw UpdateFailure.integrity }
-        try verify(candidate)
-        try Task.checkCancellation()
-        guard try App(target) == original else { throw UpdateFailure.installation }
-
-        // Both bundles are on the same volume. Keep the old bundle until the new process is ready.
-        guard renamex_np(target.path, candidate.path, UInt32(RENAME_SWAP)) == 0 else {
-            throw UpdateFailure.location
+        try await run("/usr/bin/ditto", ["-x", "-k", zip.path, stage.path], until: deadline)
+        try fm.removeItem(at: zip)
+        guard try fm.contentsOfDirectory(atPath: stage.path) == ["ShutterKey.app"] else {
+            throw UpdateFailure.integrity
         }
+        let next = try ReleaseApp(candidate)
+        guard next.identity.identifier == original.identity.identifier, next.version == release.version,
+            next.identity.build > original.identity.build
+        else { throw UpdateFailure.integrity }
+        try await verify(candidate, until: deadline)
+        if let team = try team(target), try self.team(candidate) != team { throw UpdateFailure.integrity }
+        try Task.checkCancellation()
+        guard ContinuousClock.now < deadline else { throw UpdateFailure.timeout }
+        let value = UpdateTransaction(token: token, original: original.identity, replacement: next.identity)
+        try files.record(value)
         do {
-            try verify(target)
-            try await launch(target, automatic)
+            try files.swap(value, exchanged: false)
         } catch {
-            guard renamex_np(target.path, candidate.path, UInt32(RENAME_SWAP)) == 0 else {
-                keepBackup = true
-                throw UpdateFailure.recovery
-            }
+            if files.matches(value, exchanged: false) { try files.finish(value, exchanged: false) }
+            throw error
+        }
+
+        let attempt = await MainActor.run { LaunchAttempt() }
+        do {
+            try await verify(target, until: deadline)
+            try await attempt.launch(
+                files, token: token, automatic: automatic,
+                until: min(deadline, .now + launchTimeout))
+            try files.finish(value, exchanged: true)
+        } catch {
+            try? Data().write(to: files.aborted(token), options: .atomic)
+            await attempt.abandon()
+            // An external install, failed exchange or incomplete rollback must preserve the backup.
+            do {
+                guard files.matches(value, exchanged: true) else { throw UpdateFailure.recovery }
+                try await verify(candidate, until: .now + .seconds(3))
+                try files.swap(value, exchanged: true)
+                try files.finish(value, exchanged: false)
+            } catch { throw UpdateFailure.recovery }
             throw error as? UpdateFailure ?? .relaunch
         }
     }
 
-    @MainActor
-    private static func relaunch(_ url: URL, automatic: Bool) async throws {
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = false
-        configuration.addsToRecentItems = false
-        configuration.promptsUserIfNeeded = !automatic
-        configuration.createsNewApplicationInstance = true
-        let app = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
-        guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-            app.bundleURL?.resolvingSymlinksInPath().path == url.resolvingSymlinksInPath().path
-        else { throw UpdateFailure.relaunch }
-        let deadline = ContinuousClock.now + .seconds(15)
-        while !app.isTerminated && !app.isFinishedLaunching && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        try await Task.sleep(for: .milliseconds(300))
-        guard !app.isTerminated && app.isFinishedLaunching else { throw UpdateFailure.relaunch }
+    static func recovery(at target: URL = Bundle.main.bundleURL) async -> Recovery? {
+        let files = UpdateFiles(target)
+        guard files.hasJournal else { return nil }
+        do {
+            let lock = try InstallationLock(target)
+            defer { withExtendedLifetime(lock) {} }
+            let value = try files.transaction()
+            guard value.original.identifier == Bundle.main.bundleIdentifier else { return .conflict }
+            if files.matches(value, exchanged: false) {
+                // Interrupted before the swap, or the restored version has started successfully.
+                guard
+                    value.original.version == Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
+                        as? String
+                else {
+                    return .conflict
+                }
+                try await verify(target, until: .now + .seconds(5))
+                try files.finish(value, exchanged: false)
+                return nil
+            }
+            return files.matches(value, exchanged: true) ? .available : .conflict
+        } catch { return .conflict }
+    }
+
+    static func backup(at target: URL = Bundle.main.bundleURL) -> URL {
+        let files = UpdateFiles(target)
+        guard let value = try? files.transaction(),
+            (try? ReleaseApp(files.candidate(value.token)).identity) == value.original
+        else { return files.root }
+        return files.candidate(value.token)
+    }
+
+    static func restore(at target: URL = Bundle.main.bundleURL) async throws {
+        let lock = try InstallationLock(target)
+        defer { withExtendedLifetime(lock) {} }
+        let files = UpdateFiles(target)
+        let value = try files.transaction()
+        let previous = files.candidate(value.token)
+        guard files.matches(value, exchanged: true), value.original.identifier == Bundle.main.bundleIdentifier
+        else { throw UpdateFailure.recovery }
+        let deadline = ContinuousClock.now + .seconds(10)
+        try await verify(target, until: deadline)
+        try await verify(previous, until: deadline)
+        if let team = try team(target), try self.team(previous) != team { throw UpdateFailure.recovery }
+        try Task.checkCancellation()
+        try files.swap(value, exchanged: true)
+        guard files.matches(value, exchanged: false) else { throw UpdateFailure.recovery }
+        // Keep the journal and the other copy until the restored app has launched.
     }
 }

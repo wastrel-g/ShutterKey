@@ -11,7 +11,7 @@ PROFILE := Resources/ShutterKey-Camera.mobileconfig Resources/ShutterKey-Camera-
 SIGN_IDENTITY ?= -
 INSTALL_DIR ?= $(HOME)/Applications
 
-.PHONY: all app install run test preview verify clean
+.PHONY: all app install run test preview verify clean FORCE
 all: app
 app: $(CONTENTS)/_CodeSignature/CodeResources
 
@@ -26,7 +26,11 @@ $(BUILD)/ShutterKey.icns: Tools/DrawIcon.swift Makefile | $(BUILD)
 	$(BUILD)/draw-icon $(BUILD)/ShutterKey.iconset
 	iconutil -c icns $(BUILD)/ShutterKey.iconset -o "$@"
 
-$(CONTENTS)/_CodeSignature/CodeResources: $(BUILD)/ShutterKey $(BUILD)/ShutterKey.icns Resources/Info.plist $(PROFILE)
+$(BUILD)/sign-identity: FORCE | $(BUILD)
+	@printf '%s\n' "$(SIGN_IDENTITY)" > "$@.new"
+	@if cmp -s "$@" "$@.new"; then rm -f "$@.new"; else mv -f "$@.new" "$@"; fi
+
+$(CONTENTS)/_CodeSignature/CodeResources: $(BUILD)/ShutterKey $(BUILD)/ShutterKey.icns Resources/Info.plist $(PROFILE) $(BUILD)/sign-identity
 	plutil -lint -- Resources/Info.plist $(PROFILE)
 	mkdir -p "$(CONTENTS)/MacOS" "$(CONTENTS)/Resources"
 	cp Resources/Info.plist "$(CONTENTS)/"
@@ -47,8 +51,9 @@ install: verify
 run: verify
 	open "$(APP)"
 
-$(BUILD)/tests: $(LIB) Tests/Tests.swift Tests/UpdateTests.swift Makefile | $(BUILD)
-	$(SWIFT) $(FLAGS) $(LIB) Tests/Tests.swift Tests/UpdateTests.swift -o "$@"
+TESTS := $(sort $(wildcard Tests/*Tests.swift))
+$(BUILD)/tests: $(LIB) $(TESTS) Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) $(LIB) $(TESTS) -o "$@"
 
 test: verify $(BUILD)/tests
 	$(BUILD)/tests "$(APP)" -AppleLanguages '(ru)'
@@ -63,8 +68,8 @@ preview: app $(BUILD)/preview
 
 # Run explicitly on a Mac where the camera restriction is already active.
 .PHONY: check-camera
-$(BUILD)/camera-check: Tests/CameraCheck.swift Makefile | $(BUILD)
-	$(SWIFT) $(FLAGS) Tests/CameraCheck.swift -o "$@"
+$(BUILD)/camera-check: Tests/CameraCheck.swift Sources/CameraInventory.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) Tests/CameraCheck.swift Sources/CameraInventory.swift -o "$@"
 
 check-camera: $(BUILD)/camera-check
 	$(BUILD)/camera-check
@@ -79,7 +84,7 @@ $(BUILD)/installer/design: Tools/Installer.swift Tools/Theme.swift Makefile | $(
 
 .PHONY: package
 package: test $(BUILD)/installer/design $(BUILD)/slices/arm64/ShutterKey $(BUILD)/slices/x86_64/ShutterKey
-	/bin/zsh Tools/Package.zsh "$(BUILD)" "$(SIGN_IDENTITY)"
+	NOTARIZE="$(NOTARIZE)" NOTARY_PROFILE="$(NOTARY_PROFILE)" /bin/zsh Tools/Package.zsh "$(BUILD)" "$(SIGN_IDENTITY)"
 
 clean:
 	rm -rf build
@@ -103,18 +108,24 @@ lint:
 format:
 	xcrun swift-format format --in-place Sources/*.swift Tests/*.swift Tools/*.swift
 
-$(BUILD)/release-check: Sources/Updates.swift Sources/Release.swift Sources/Localization.swift Tests/ReleaseCheck.swift Makefile | $(BUILD)
-	$(SWIFT) $(FLAGS) Sources/Updates.swift Sources/Release.swift Sources/Localization.swift Tests/ReleaseCheck.swift -o "$@"
+ARTIFACT_LIB := Sources/BoundedProcess.swift Sources/Release.swift Sources/ReleaseApp.swift Tools/ReleaseArtifacts.swift
+RELEASE_LIB := $(ARTIFACT_LIB) Sources/Updates.swift Sources/Localization.swift
+RELEASE_MODE ?= $(if $(filter -,$(SIGN_IDENTITY)),local,notarized)
 
-$(BUILD)/sign-update: Sources/Release.swift Tools/SignUpdate.swift Makefile | $(BUILD)
-	$(SWIFT) $(FLAGS) Sources/Release.swift Tools/SignUpdate.swift -o "$@"
+$(BUILD)/release-check: $(RELEASE_LIB) Tests/ReleaseCheck.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) $(RELEASE_LIB) Tests/ReleaseCheck.swift -o "$@"
+
+$(BUILD)/sign-update: $(ARTIFACT_LIB) Tools/SignUpdate.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) $(ARTIFACT_LIB) Tools/SignUpdate.swift -o "$@"
 
 .PHONY: create-release-key sign-update test-update test-menu
 $(BUILD)/menu-check: $(LIB) Tests/UpdateMenu.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) $(LIB) Tests/UpdateMenu.swift -o "$@"
 
 test-menu: app $(BUILD)/menu-check
-	$(BUILD)/menu-check "$(APP)"
+	for scenario in plain return space login escape confirm mouse update update-space update-mouse; do \
+		$(BUILD)/menu-check "$(APP)" $$scenario || exit 1; \
+	done
 
 $(BUILD)/update-fixture: $(LIB) Tests/UpdateIntegration.swift Makefile | $(BUILD)
 	$(SWIFT) $(FLAGS) $(LIB) Tests/UpdateIntegration.swift -o "$@"
@@ -125,12 +136,21 @@ test-update: $(BUILD)/update-fixture
 create-release-key: $(BUILD)/sign-update
 	$(BUILD)/sign-update create-key
 
-VERSION = $$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
-UPDATE_KEY = $$(plutil -extract ShutterKeyUpdatePublicKey raw Resources/Info.plist)
+.PHONY: verify-package test-package notarized-package
+verify-package: $(BUILD)/sign-update
+	$(BUILD)/sign-update verify "$(BUILD)/dist" Resources/Info.plist "$(RELEASE_MODE)"
+
+test-package: verify-package
+	/bin/zsh Tests/ReleaseArtifacts.zsh "$(BUILD)"
+
+notarized-package:
+	@test "$(SIGN_IDENTITY)" != "-" && test -n "$(NOTARY_PROFILE)" || { echo "Set SIGN_IDENTITY and NOTARY_PROFILE for notarization."; exit 1; }
+	$(MAKE) package NOTARIZE=1
+	$(MAKE) verify-package RELEASE_MODE=notarized
 
 sign-update: $(BUILD)/sign-update
-	$(BUILD)/sign-update sign "$(VERSION)" "$(UPDATE_KEY)" "$(BUILD)/dist/ShutterKey.zip"
-	cd $(BUILD)/dist && shasum -a 256 ShutterKey.dmg ShutterKey.zip ShutterKey.update.json > SHA256SUMS
+	$(BUILD)/sign-update sign "$(BUILD)/dist" Resources/Info.plist "$(RELEASE_MODE)"
+	cd $(BUILD)/dist && shasum -a 256 ShutterKey.dmg ShutterKey.zip ShutterKey.update.json > SHA256SUMS && shasum -a 256 -c SHA256SUMS
 
 check-release: $(BUILD)/release-check
-	$(BUILD)/release-check "$(VERSION)" "$(UPDATE_KEY)"
+	$(BUILD)/release-check Resources/Info.plist "$(RELEASE_MODE)"

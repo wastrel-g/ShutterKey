@@ -4,7 +4,7 @@ import LocalAuthentication
 import ServiceManagement
 
 enum ProtectedAction: CaseIterable {
-    case quit, disableLogin, manageRestriction
+    case quit, disableLogin, manageRestriction, restore
 
     func policy(touchID: Bool, availabilityError: Int?) -> LAPolicy {
         guard self == .manageRestriction else { return .deviceOwnerAuthentication }
@@ -19,6 +19,7 @@ enum ProtectedAction: CaseIterable {
     var reason: String {
         switch self {
         case .quit: localized("Подтвердите выход из ShutterKey.", "Quit ShutterKey.")
+        case .restore: localized("Вернуть предыдущую версию ShutterKey.", "Restore the previous ShutterKey version.")
         case .disableLogin:
             localized("Отключить запуск ShutterKey при входе в macOS.", "Stop opening ShutterKey at login.")
         case .manageRestriction:
@@ -28,7 +29,34 @@ enum ProtectedAction: CaseIterable {
     }
 }
 
-enum Approval: Equatable { case granted, cancelled, failed, busy }
+enum Approval: Equatable {
+    case granted, cancelled, locked, unavailable, failed, busy
+
+    static func failure(_ code: LAError.Code?) -> Self {
+        switch code {
+        case .appCancel, .userCancel, .systemCancel, .userFallback: .cancelled
+        case .biometryLockout: .locked
+        case .biometryNotAvailable, .biometryNotEnrolled, .passcodeNotSet, .notInteractive: .unavailable
+        default: .failed
+        }
+    }
+
+    var message: String? {
+        switch self {
+        case .locked:
+            localized(
+                "Touch ID заблокирован. Разблокируйте Mac паролем и повторите.",
+                "Touch ID is locked. Unlock your Mac with your password and try again.")
+        case .unavailable:
+            localized(
+                "Проверка недоступна. Проверьте Touch ID и пароль в настройках Mac.",
+                "Authentication unavailable. Check Touch ID and your Mac password in Settings.")
+        case .failed:
+            localized("Не удалось подтвердить личность. Повторите попытку.", "Authentication failed. Try again.")
+        default: nil
+        }
+    }
+}
 
 @MainActor
 final class OwnerGate {
@@ -57,16 +85,16 @@ final class OwnerGate {
         let available = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
         let policy = action.policy(touchID: context.biometryType == .touchID, availabilityError: error?.code)
         if policy == .deviceOwnerAuthenticationWithBiometrics {
-            guard available else { return .failed }
+            guard available else { return .failure(error.flatMap { LAError.Code(rawValue: $0.code) }) }
             context.localizedFallbackTitle = ""
-        } else if !context.canEvaluatePolicy(policy, error: nil) {
-            return .failed
+        } else if !context.canEvaluatePolicy(policy, error: &error) {
+            return .failure(error.flatMap { LAError.Code(rawValue: $0.code) })
         }
         do {
             let success = try await context.evaluatePolicy(policy, localizedReason: action.reason)
             return success ? .granted : .failed
-        } catch let error as LAError where [.appCancel, .userCancel, .systemCancel].contains(error.code) {
-            return .cancelled
+        } catch let error as LAError {
+            return .failure(error.code)
         } catch {
             return .failed
         }
@@ -103,10 +131,14 @@ enum SystemActionError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .damagedProfile: localized("Проверьте целостность сборки ShutterKey", "Check your copy of ShutterKey")
-        case .profileHandler: localized("macOS не открыла профиль камеры", "macOS could not open the camera profile")
+        case .damagedProfile:
+            localized(
+                "Повреждён профиль камеры. Переустановите ShutterKey.", "Camera profile damaged. Reinstall ShutterKey.")
+        case .profileHandler:
+            localized("Профиль не открылся. Откройте управление профилями.", "Profile did not open. Open Profiles.")
         case .settings: localized("Откройте «Системные настройки» вручную.", "Open System Settings manually.")
-        case .login: localized("Проверьте «Объекты входа» в macOS", "Check Login Items in System Settings")
+        case .login:
+            localized("Автозапуск не изменён. Проверьте объекты входа.", "Login setting unchanged. Check Login Items.")
         }
     }
 }
@@ -118,11 +150,12 @@ enum SystemActions {
         do {
             if enabled && before == .off {
                 try service.register()
-            } else if !enabled && before == .enabled {
+            } else if !enabled && (before == .enabled || before == .needsApproval) {
                 try service.unregister()
             }
         } catch {
             if enabled && [.enabled, .requiresApproval].contains(service.status) { return }
+            if !enabled && LoginState(service.status) == .off { return }
             throw SystemActionError.login
         }
         let status = LoginState(service.status)

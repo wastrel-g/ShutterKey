@@ -1,4 +1,15 @@
-import AppKit
+import Foundation
+
+enum ProfileSource: Equatable, Sendable {
+    case checking
+    case owned(CameraProfile)
+    case external, managed, unreadable, conflict
+
+    var owned: CameraProfile? {
+        if case .owned(let profile) = self { return profile }
+        return nil
+    }
+}
 
 enum CameraProfile: CaseIterable, Sendable {
     case current
@@ -30,38 +41,60 @@ enum CameraProfile: CaseIterable, Sendable {
         let command = "/usr/bin/profiles remove -type configuration -identifier \(identifier) -forced"
         let question = localized(
             "Снять блокировку камеры для всех пользователей Mac?", "Unblock the camera for all users on this Mac?")
-        return "do shell script \"\(command)\" with administrator privileges with prompt \"\(question)\""
+        return """
+            try
+                do shell script "\(command)" with administrator privileges with prompt "\(question)"
+                return "submitted"
+            on error number -128
+                return "cancelled"
+            end try
+            """
     }
 
-    static func installed() async -> Self? {
-        await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
-            process.arguments = ["-xml", "-timeout", "8", "SPConfigurationProfileDataType"]
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = FileHandle.nullDevice
-            do { try process.run() } catch { return nil }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            return matching(data)
-        }.value
+    static func installed() async -> ProfileSource {
+        guard
+            let report = try? await BoundedProcess.run(
+                URL(fileURLWithPath: "/usr/sbin/system_profiler"),
+                ["-xml", "-timeout", "8", "SPConfigurationProfileDataType"],
+                until: .now + .seconds(12), outputLimit: 8 * 1024 * 1024),
+            report.status == 0, !Task.isCancelled
+        else { return .unreadable }
+        return source(report.output)
     }
 
     private typealias Record = [String: Any]
 
-    static func matching(_ data: Data) -> Self? {
+    static func source(_ data: Data) -> ProfileSource {
         guard let report = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [Record],
-            report.count == 1, let sections = report[0]["_items"] as? [Record]
-        else { return nil }
-        let profiles = sections.filter { $0["_name"] as? String == "spconfigprofile_section_deviceconfigprofiles" }
-            .flatMap { $0["_items"] as? [Record] ?? [] }
+            report.count == 1, let sections = report[0]["_items"] as? [Record],
+            sections.allSatisfy({ $0["_name"] is String && $0["_items"] is [Record] })
+        else { return .unreadable }
+        let device = sections.filter { $0["_name"] as? String == "spconfigprofile_section_deviceconfigprofiles" }
+        guard device.count <= 1 else { return .conflict }
+        guard let profiles = device.first?["_items"] as? [Record] else { return .external }
+        guard profiles.allSatisfy({ $0["spconfigprofile_profile_identifier"] is String }) else {
+            return .unreadable
+        }
         let candidates = profiles.filter { profile in
             allCases.contains { $0.identifier == profile["spconfigprofile_profile_identifier"] as? String }
         }
-        guard candidates.count == 1, let record = candidates.first else { return nil }
-        return allCases.first { $0.matches(record) }
+        guard candidates.count <= 1 else { return .conflict }
+        guard let record = candidates.first else {
+            let managed = profiles.contains { record in
+                guard record["spconfigprofile_install_source"] as? String == "MDM",
+                    let items = record["_items"] as? [Record]
+                else { return false }
+                return items.contains {
+                    $0["_name"] as? String == CameraPolicy.domain
+                        && ($0["spconfigprofile_payload_data"] as? String)?.range(
+                            of: #"\ballowCamera\s*=\s*0\s*;"#, options: .regularExpression) != nil
+                }
+            }
+            return managed ? .managed : .external
+        }
+        if record["spconfigprofile_install_source"] as? String == "MDM" { return .managed }
+        guard let profile = allCases.first(where: { $0.matches(record) }) else { return .unreadable }
+        return .owned(profile)
     }
 
     private func matches(_ profile: Record) -> Bool {
@@ -84,42 +117,56 @@ enum CameraProfile: CaseIterable, Sendable {
 }
 
 enum RemovalResult: Equatable {
-    case removed, cancelled, authenticationFailed, useSettings, failed, stillRestricted
+    case submitted, cancelled
+    case authentication(Approval)
+    case changed(ProfileSource)
+    case failed, uncertain
 }
 
 @MainActor
 enum ProfileRemoval {
     static func remove(
-        gate: OwnerGate,
-        isVerified: @MainActor () -> Bool,
-        policy: @MainActor () -> CameraPolicy = CameraPolicy.read,
-        inspect: @MainActor () async -> CameraProfile? = CameraProfile.installed,
-        perform: @MainActor (CameraProfile) -> RemovalResult = runApprovedCommand
+        _ expected: CameraProfile, gate: OwnerGate,
+        isVerified: @MainActor () -> Bool, policy: @MainActor () -> CameraPolicy = CameraPolicy.read,
+        inspect: @MainActor () async -> ProfileSource = CameraProfile.installed,
+        perform: @MainActor (CameraProfile) async -> RemovalResult = runApprovedCommand
     ) async -> RemovalResult {
-        guard !Task.isCancelled, isVerified(), policy() == .denied else { return .cancelled }
-        switch await gate.request(.manageRestriction) {
+        func valid() -> Bool { !Task.isCancelled && isVerified() && policy() == .denied }
+        guard valid(), !gate.busy else { return .cancelled }
+        let before = await inspect()
+        guard valid() else { return .cancelled }
+        guard before == .owned(expected) else { return .changed(before) }
+        let approval = await gate.request(.manageRestriction)
+        switch approval {
         case .cancelled, .busy: return .cancelled
-        case .failed: return .authenticationFailed
         case .granted: break
+        default: return .authentication(approval)
         }
-        guard !Task.isCancelled, isVerified(), policy() == .denied else { return .cancelled }
-        guard let profile = await inspect() else { return .useSettings }
-        guard !Task.isCancelled, isVerified(), policy() == .denied else { return .cancelled }
-        let result = perform(profile)
-        guard result == .removed else { return result }
-        // Profile removal can finish before preferences update.
-        for delay in [100, 250, 500, 1000] {
-            if policy() == .unmanaged { return .removed }
-            try? await Task.sleep(for: .milliseconds(delay))
-        }
-        return policy() == .unmanaged ? .removed : .stillRestricted
+        guard valid() else { return .cancelled }
+        let after = await inspect()
+        guard valid() else { return .cancelled }
+        guard after == before else { return .changed(after) }
+        return await perform(expected)
     }
 
-    private static func runApprovedCommand(_ profile: CameraProfile) -> RemovalResult {
-        guard let script = NSAppleScript(source: profile.removalScript) else { return .failed }
-        var error: NSDictionary?
-        script.executeAndReturnError(&error)
-        if let number = error?[NSAppleScript.errorNumber] as? Int, number == -128 { return .cancelled }
-        return error == nil ? .removed : .failed
+    nonisolated static func runApprovedCommand(_ profile: CameraProfile) async -> RemovalResult {
+        do {
+            let result = try await BoundedProcess.run(
+                URL(fileURLWithPath: "/usr/bin/osascript"), ["-e", profile.removalScript],
+                until: .now + .seconds(120), outputLimit: 256)
+            guard result.status == 0 else { return .failed }
+            switch String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "submitted": return .submitted
+            case "cancelled": return .cancelled
+            default: return .uncertain
+            }
+        } catch is CancellationError {
+            return .cancelled
+        } catch BoundedProcess.Failure.timeout {
+            // macOS may still be applying an approved change. Do not retry automatically.
+            return .uncertain
+        } catch {
+            return .failed
+        }
     }
 }

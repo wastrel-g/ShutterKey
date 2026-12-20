@@ -6,21 +6,37 @@ final class StatusMenu: NSObject {
     var onAction: ((MenuAction) -> Void)?
     var onShortcut: (() -> Bool)?
     private weak var statusItem: NSStatusItem?
-    private weak var updateItem: NSMenuItem?
+    private let settings = NSMenu(title: localized("Настройки", "Settings"))
+    private let cameraItem = NSMenuItem()
+    private let updateItem = NSMenuItem()
+    private let loginItem = NSMenuItem()
+    private let automatic = NSMenuItem()
+    private let icons = NSMenuItem()
+    private let message = NSMenuItem()
+    private let warning = NSTextField(wrappingLabelWithString: "")
+    private var commands: [MenuAction: NSMenuItem] = [:]
+    private lazy var cameraButton = CameraButton { [weak self] in self?.pressCamera() }
+    private lazy var updateButton = UpdateButton { [weak self] in
+        guard let self else { return }
+        self.selected(self.updateItem)
+    }
     private var opening = false
+    private var closing = false
+    private var updateSelected = false
     private let bundle: Bundle
 
     init(bundle: Bundle = .main) {
         self.bundle = bundle
         super.init()
         menu.autoenablesItems = false
-        menu.minimumWidth = 266
+        menu.minimumWidth = MenuButton.width + 12
         menu.allowsContextMenuPlugIns = false
         if #available(macOS 15.2, *) { menu.automaticallyInsertsWritingToolsItems = false }
     }
 
     func attach(to item: NSStatusItem) {
         statusItem = item
+        (NSApp as? MenuApplication)?.statusMenu = self
         item.button?.target = self
         item.button?.action = #selector(clicked)
         item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
@@ -34,6 +50,8 @@ final class StatusMenu: NSObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.opening = false
+                self.closing = false
+                self.updateSelected = false
                 guard let item = self.statusItem, item.menu == nil, let button = item.button else { return }
                 item.menu = self.menu
                 button.performClick(nil)
@@ -42,8 +60,8 @@ final class StatusMenu: NSObject {
     }
 
     static func isShortcut(event: NSEvent.EventType?, buttons: Int, modifiers: NSEvent.ModifierFlags) -> Bool {
-        // The system can deliver a secondary click as a primary click on macOS 27.
-        event == .rightMouseDown || buttons == 2 || modifiers.contains(.option)
+        event == .leftMouseDown && buttons == 1
+            && modifiers.intersection([.option, .command, .control, .shift]) == .option
     }
 
     @objc private func clicked() {
@@ -51,6 +69,61 @@ final class StatusMenu: NSObject {
             event: NSApp.currentEvent?.type, buttons: NSEvent.pressedMouseButtons, modifiers: NSEvent.modifierFlags)
         if shortcut, onShortcut?() == true { return }
         show()
+    }
+
+    func handleKey(_ event: NSEvent) -> Bool {
+        guard cameraButton.window?.isVisible == true, [36, 76, 49].contains(event.keyCode),
+            event.modifierFlags.intersection([.option, .command, .control, .shift]).isEmpty
+        else { return false }
+        if closing { return true }
+        let target = menu.highlightedItem ?? (updateSelected ? updateItem : cameraItem)
+        guard target === cameraItem || target === updateItem else { return false }
+        if target.isEnabled && !event.isARepeat {
+            if target === cameraItem { pressCamera() } else { selected(updateItem) }
+        }
+        return true
+    }
+
+    private func pressCamera() {
+        guard !closing, cameraItem.isEnabled, let action = command(cameraItem) else { return }
+        closing = cameraButton.window?.isVisible == true
+        menu.cancelTracking()
+        onAction?(action)
+    }
+
+    static func statusImage(
+        _ indicator: StatusIndicator, cameraIcons: Bool = false,
+        highContrast: Bool = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    ) -> NSImage? {
+        guard let power = powerImage(blocked: true) else { return nil }
+        if indicator == .blocked && !cameraIcons { return power }
+        if indicator == .off && !cameraIcons && !highContrast { return powerImage(blocked: false) }
+        let name: String =
+            switch indicator {
+            case .blocked: "video.slash"
+            case .off: cameraIcons ? "video" : "circle"
+            case .active: "video.fill"
+            case .activeWarning: "video.badge.exclamationmark"
+            case .warning: "exclamationmark.triangle"
+            case .checking: "clock"
+            }
+        let symbol =
+            (NSImage(systemSymbolName: name, accessibilityDescription: nil)
+            ?? NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil))?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: highContrast ? .bold : .semibold))
+        guard let symbol else { return nil }
+        let image = NSImage(size: power.size, flipped: false) { rect in
+            let factor = min(rect.width / symbol.size.width, rect.height / symbol.size.height, 1)
+            let size = NSSize(width: symbol.size.width * factor, height: symbol.size.height * factor)
+            symbol.draw(
+                in: NSRect(
+                    x: rect.midX - size.width / 2, y: rect.midY - size.height / 2,
+                    width: size.width, height: size.height))
+            return true
+        }
+        image.isTemplate = true
+        image.alignmentRect = power.alignmentRect
+        return image
     }
 
     static func powerImage(blocked: Bool) -> NSImage? {
@@ -71,7 +144,12 @@ final class StatusMenu: NSObject {
                     x: rect.midX - diameter / 2, y: rect.midY - diameter / 2,
                     width: diameter, height: diameter))
             circle.lineWidth = 2
-            NSColor(srgbRed: 0.875, green: 0.49, blue: 0.50, alpha: 1).setStroke()
+            let dark = NSAppearance.currentDrawing().bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let tint =
+                dark
+                ? NSColor(srgbRed: 1, green: 0.62, blue: 0.64, alpha: 1)
+                : NSColor(srgbRed: 0.78, green: 0.35, blue: 0.38, alpha: 1)
+            tint.setStroke()
             circle.stroke()
             return true
         }
@@ -80,90 +158,140 @@ final class StatusMenu: NSObject {
         return ring
     }
 
-    func update(_ state: MenuState) {
-        menu.removeAllItems()
-        let status = add(state.title, state.primary, key: "\r")
-        status.keyEquivalentModifierMask = []
-        status.view = CameraButton(state: state) { [weak self, weak status] in
-            guard let self, let status, status.menu === self.menu, status.isEnabled else { return }
-            self.menu.cancelTracking()
-            self.selected(status)
-        }
+    private func buildMenu() {
+        settings.autoenablesItems = false
+        settings.allowsContextMenuPlugIns = false
+        if #available(macOS 15.2, *) { settings.automaticallyInsertsWritingToolsItems = false }
+        cameraItem.view = cameraButton
+        menu.addItem(cameraItem)
         menu.addItem(.separator())
-
-        if let message = state.notice {
-            add(
-                localized("Не удалось выполнить действие", "Action failed"), .dismiss,
-                symbol: "exclamationmark.triangle", detail: message)
-            menu.addItem(.separator())
-        }
-        if state.primary == .resumeInstall {
-            add(localized("Открыть профиль заново", "Open Profile Again"), .reopenProfile, symbol: "arrow.clockwise")
-        }
-        switch state.login {
-        case .enabled, .off:
-            let enabled = state.login == .enabled
-            add(
-                enabled
-                    ? localized("Отключить автозапуск", "Disable Open at Login")
-                    : localized("Включить автозапуск", "Open at Login"), .login,
-                symbol: enabled ? "checkmark.circle" : "circle")
-        case .needsApproval:
-            add(localized("Разрешить автозапуск", "Allow Open at Login"), .approveLogin, symbol: "arrow.up.forward")
-        case .unavailable:
-            add(localized("Настройки автозапуска", "Login Items Settings"), .approveLogin)
-        }
-        let settings = NSMenuItem(title: localized("Настройки", "Settings"), action: nil, keyEquivalent: "")
-        setSymbol("gearshape", for: settings)
-        let submenu = NSMenu(title: settings.title)
-        submenu.autoenablesItems = false
-        submenu.allowsContextMenuPlugIns = false
-        if #available(macOS 15.2, *) { submenu.automaticallyInsertsWritingToolsItems = false }
-        let automatic = add(
-            localized("Обновляться автоматически", "Update Automatically"), .automaticUpdates, in: submenu)
-        automatic.state = state.automaticUpdates ? .on : .off
+        add(localized("Отменить ожидание", "Stop Waiting"), .cancelWaiting, symbol: "xmark.circle")
+        add(localized("Открыть профиль заново", "Open Profile Again"), .reopenProfile, symbol: "arrow.clockwise")
+        setSymbol("arrow.right.to.line", for: loginItem)
+        menu.addItem(loginItem)
+        add(localized("Разрешить в macOS…", "Allow in System Settings…"), .approveLogin, symbol: "arrow.up.forward")
+        let preferences = NSMenuItem(title: settings.title, action: nil, keyEquivalent: "")
+        setSymbol("gearshape", for: preferences)
+        preferences.submenu = settings
+        menu.addItem(preferences)
+        settings.addItem(automatic)
         automatic.toolTip = localized(
             "Раз в сутки проверять обновления и устанавливать их с перезапуском ShutterKey",
             "Check daily, install updates and restart ShutterKey")
-        submenu.addItem(.separator())
-        add(localized("Доступ к камере", "Camera Access"), .cameraSettings, in: submenu)
-        add(localized("Экранное время", "Screen Time"), .screenTime, in: submenu)
-        settings.submenu = submenu
-        menu.addItem(settings)
-        let update = add(state.update.title, .updates)
-        updateItem = update
-        update.view = UpdateButton { [weak self, weak update] in
-            guard let self, let update, update.menu === self.menu else { return }
-            self.selected(update)
-        }
-        displayUpdate(state.update, enabled: !state.busy)
+        add(localized("Обновить сведения о версии", "Refresh Update Offer"), .refreshUpdates, in: settings)
+        settings.addItem(icons)
+        settings.addItem(.separator())
+        add(localized("Управление профилями…", "Profiles…"), .profiles, in: settings)
+        add(localized("Доступ к камере…", "Camera Access…"), .cameraSettings, in: settings)
+        add(localized("Экранное время…", "Screen Time…"), .screenTime, in: settings)
+        updateItem.view = updateButton
+        menu.addItem(updateItem)
+        add(
+            localized("Восстановить предыдущую версию…", "Restore Previous Version…"), .restore,
+            symbol: "arrow.uturn.backward")
         menu.addItem(.separator())
-        let quit = add(localized("Выйти из ShutterKey", "Quit ShutterKey"), .quit, symbol: "touchid", key: "q")
+        let quit = add(localized("Выйти из ShutterKey", "Quit ShutterKey"), .quit, symbol: "power", key: "q")
         quit.toolTip = localized(
             "Подтвердите выход с помощью Touch ID или пароля Mac.", "Confirm with Touch ID or your Mac password.")
+        warning.font = .systemFont(ofSize: 12)
+        warning.textColor = .labelColor
+        warning.frame = NSRect(x: 12, y: 3, width: MenuButton.width - 24, height: 34)
+        warning.autoresizingMask = .width
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: MenuButton.width, height: 40))
+        box.autoresizingMask = .width
+        box.addSubview(warning)
+        message.view = box
+        menu.addItem(message)
+        add(localized("Закрыть сообщение", "Dismiss Message"), .dismiss, symbol: "xmark.circle")
         addFooter()
-        if state.busy {
-            for item in menu.items { item.isEnabled = false }
+    }
+
+    func update(_ state: MenuState) {
+        if menu.items.isEmpty { buildMenu() }
+        for item in menu.items + settings.items where item.action != nil || item.submenu != nil {
+            item.isEnabled = !state.busy
         }
+        configure(cameraItem, title: state.title, action: state.primary, enabled: !state.busy)
+        cameraButton.display(state)
+        let removalHelp = localized(
+            "На Mac с настроенным Touch ID нужен отпечаток. В остальных случаях используйте пароль Mac.",
+            "Use your fingerprint if Touch ID is set up. Otherwise use your Mac password.")
+        cameraButton.toolTip = state.primary == .manage ? removalHelp : state.camera.summary
+        cameraButton.setAccessibilityHelp(cameraButton.toolTip)
+        showCommand(.cancelWaiting, when: state.waiting || state.progress == .delayed)
+        showCommand(.reopenProfile, when: state.progress == .waiting)
+        let login = state.login
+        let pending = login == .needsApproval
+        let loginTitle =
+            pending
+            ? localized("Автозапуск ждёт разрешения", "Open at Login Pending")
+            : localized("Запускать при входе", "Open at Login")
+        configure(
+            loginItem, title: loginTitle,
+            action: login == .unavailable ? .approveLogin : (login == .off ? .enableLogin : .disableLogin),
+            enabled: !state.busy)
+        loginItem.state = pending ? .mixed : (login == .enabled ? .on : .off)
+        updateButton.alignWithItems(showingCheckmark: loginItem.state != .off)
+        loginItem.toolTip = pending ? localized("Отменить регистрацию", "Cancel Registration") : nil
+        showCommand(.approveLogin, when: pending)
+        configure(
+            automatic, title: localized("Обновляться автоматически", "Update Automatically"),
+            action: state.automaticUpdates ? .disableAutomatic : .enableAutomatic, enabled: !state.busy)
+        automatic.state = state.automaticUpdates ? .on : .off
+        configure(
+            icons, title: localized("Значки камеры в строке меню", "Camera Icons in Menu Bar"),
+            action: state.cameraIcons ? .powerIcons : .cameraIcons, enabled: !state.busy)
+        icons.state = state.cameraIcons ? .on : .off
+        displayUpdate(state.update, enabled: !state.busy, canRestore: state.canRestore)
+        warning.stringValue = state.notice ?? ""
+        message.setAccessibilityLabel(warning.stringValue)
+        message.isHidden = state.notice == nil
+        message.isEnabled = false
+        commands[.dismiss]?.isHidden = state.notice == nil
+        for item in menu.items where item.isHidden { item.isEnabled = false }
     }
 
-    func displayUpdate(_ value: UpdateState, enabled: Bool) {
-        guard let item = updateItem, let button = item.view as? UpdateButton else { return }
-        item.title = value.title
-        item.isEnabled = enabled && value.actionable
-        item.toolTip = value.help
-        button.display(value, enabled: enabled)
+    private func showCommand(_ action: MenuAction, when visible: Bool) {
+        guard let item = commands[action] else { return }
+        // Defer insertions and removals above the update row until tracking ends.
+        if cameraButton.window?.isVisible != true { item.isHidden = !visible }
+        if !visible { item.isEnabled = false }
     }
 
-    func highlightUpdate(_ item: NSMenuItem?) {
-        (updateItem?.view as? UpdateButton)?.menuHighlight = item === updateItem
+    func displayUpdate(_ value: UpdateState, enabled: Bool, canRestore: Bool = false) {
+        let recovery = value == .failed(.recovery)
+        commands[.restore]?.isHidden = !recovery || !canRestore
+        commands[.restore]?.isEnabled = enabled && recovery && canRestore
+        commands[.refreshUpdates]?.isEnabled =
+            enabled && !recovery && !value.animates && value != .waiting && value != .restored
+        // Disabling a highlighted NSMenuItem clears keyboard focus. Its embedded button
+        // and the action handler still reject repeated checks while waiting for GitHub.
+        configure(
+            updateItem, title: value.title, action: recovery ? .revealBackup : .updates,
+            enabled: enabled && (value.actionable || (value == .checking && menu.highlightedItem === updateItem)))
+        updateItem.toolTip = value.help
+        updateButton.display(value, enabled: enabled)
+    }
+
+    func highlight(_ item: NSMenuItem?) {
+        if let item { updateSelected = item === updateItem }
+        cameraButton.menuHighlight = item === cameraItem
+        updateButton.menuHighlight = item === updateItem
+    }
+
+    private func configure(_ item: NSMenuItem, title: String, action: MenuAction?, enabled: Bool) {
+        if item.title != title { item.title = title }
+        item.identifier = action.map { .init($0.rawValue) }
+        item.target = self
+        item.action = action == nil ? nil : #selector(selected(_:))
+        item.isEnabled = enabled && action != nil
     }
 
     private func addFooter() {
         guard let credit = bundle.object(forInfoDictionaryKey: "NSHumanReadableCopyright") as? String,
             let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         else { return }
-        let footer = NSView(frame: NSRect(x: 0, y: 0, width: 254, height: 22))
+        let footer = NSView(frame: NSRect(x: 0, y: 0, width: MenuButton.width, height: 22))
         footer.autoresizingMask = .width
         let text = NSMutableAttributedString(
             string: credit,
@@ -199,15 +327,14 @@ final class StatusMenu: NSObject {
 
     @discardableResult
     private func add(
-        _ title: String, _ action: MenuAction, symbol: String? = nil, detail: String? = nil,
+        _ title: String, _ action: MenuAction, symbol: String? = nil,
         key: String = "", in parent: NSMenu? = nil
     ) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(selected(_:)), keyEquivalent: key)
         item.target = self
         item.identifier = .init(action.rawValue)
         if let symbol { setSymbol(symbol, for: item) }
-        if #available(macOS 14.4, *) { item.subtitle = detail }
-        item.toolTip = detail
+        commands[action] = item
         (parent ?? menu).addItem(item)
         return item
     }
@@ -219,88 +346,15 @@ final class StatusMenu: NSObject {
         #endif
     }
 
+    private func command(_ item: NSMenuItem) -> MenuAction? {
+        guard item.isEnabled, !item.isHidden, let id = item.identifier?.rawValue else { return nil }
+        return MenuAction(rawValue: id)
+    }
+
     @objc private func selected(_ item: NSMenuItem) {
-        guard item.isEnabled, let id = item.identifier?.rawValue, let action = MenuAction(rawValue: id) else { return }
+        if item === updateItem && !updateButton.isEnabled { return }
+        guard let action = command(item) else { return }
+        updateSelected = item === updateItem
         onAction?(action)
     }
-}
-
-@MainActor
-private final class CameraButton: NSButton {
-    private let activate: () -> Void
-    private var hovered = false {
-        didSet { needsDisplay = true }
-    }
-
-    init(state: MenuState, activate: @escaping () -> Void) {
-        self.activate = activate
-        let heading = NSTextField(labelWithString: state.title)
-        heading.font = .systemFont(ofSize: 14, weight: .semibold)
-        heading.textColor = .labelColor
-        heading.sizeToFit()
-        let detail = NSTextField(labelWithString: state.detail)
-        detail.font = .systemFont(ofSize: 12)
-        detail.textColor = .secondaryLabelColor
-        detail.sizeToFit()
-        let width = max(254, 67 + max(heading.frame.width, detail.frame.width))
-        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 54))
-        autoresizingMask = [.width]
-        title = ""
-        isBordered = false
-        isEnabled = !state.busy
-        target = self
-        action = #selector(press)
-        setButtonType(.momentaryChange)
-        let warning =
-            state.camera.activity == .active || state.restrictionLost
-            || (state.camera.policy == .denied && !state.camera.isBlocked && state.camera.activity != .checking)
-        let blocked = state.camera.isBlocked
-        let camera = NSImageView(frame: NSRect(x: 10, y: 8, width: 38, height: 38))
-        let color: NSColor = warning ? .systemOrange : (blocked ? .systemBlue : .systemGray)
-        let symbol = blocked ? "video.slash.circle.fill" : "video.circle.fill"
-        let config = NSImage.SymbolConfiguration(pointSize: 32, weight: .regular)
-            .applying(.init(paletteColors: [.white, color]))
-        camera.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
-        camera.imageScaling = .scaleProportionallyUpOrDown
-        heading.setFrameOrigin(NSPoint(x: 54, y: isFlipped ? 9 : 27))
-        detail.setFrameOrigin(NSPoint(x: 54, y: isFlipped ? 28 : 10))
-        for view in [camera, heading, detail] as [NSView] {
-            view.setAccessibilityElement(false)
-            view.alphaValue = state.busy ? 0.55 : 1
-            addSubview(view)
-        }
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-        setAccessibilityLabel(state.title + ". " + state.detail)
-        setAccessibilityHelp(state.camera.summary)
-        addTrackingArea(
-            NSTrackingArea(
-                rect: .zero,
-                options: [
-                    .inVisibleRect, .mouseEnteredAndExited,
-                    .activeAlways, .enabledDuringMouseDrag,
-                ],
-                owner: self, userInfo: nil))
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        super.hitTest(point) == nil ? nil : self
-    }
-
-    override func mouseEntered(with event: NSEvent) { hovered = true }
-    override func mouseExited(with event: NSEvent) { hovered = false }
-
-    override func draw(_ dirtyRect: NSRect) {
-        if isEnabled && (hovered || isHighlighted || enclosingMenuItem?.isHighlighted == true) {
-            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.14 : 0.075).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 1), xRadius: 10, yRadius: 10).fill()
-        }
-    }
-
-    @objc private func press() {
-        if isEnabled { activate() }
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
 }

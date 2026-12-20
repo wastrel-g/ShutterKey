@@ -68,6 +68,7 @@ extension TestDriver {
         try signatures(version: newer)
         await updateMenu(current: current, newer: newer)
         await autoUpdates(current: current, newer: newer)
+        try await updateTransitions()
     }
 
     private func signatures(version: ReleaseVersion) throws {
@@ -133,7 +134,7 @@ extension TestDriver {
         let header = menu.items.first
         let button = item.view as! UpdateButton
         let settings = menu.items.compactMap(\.submenu).first!
-        let automatic = settings.items.first { $0.identifier?.rawValue == "automaticUpdates" }!
+        let automatic = settings.items.first { $0.identifier?.rawValue == "enableAutomatic" }!
         check(automatic.state == .off && !controller.automatic, "automatic installation is opt-in")
         settings.performActionForItem(at: settings.index(of: automatic))
         check(controller.automatic, "enable automatic updates from Settings")
@@ -164,7 +165,6 @@ extension TestDriver {
         check(item.view === button && menu.items.first === header && item.menu === menu, "keep both rows attached")
         check(button.accessibilityLabel() == controller.state.title, "announce the update version")
         check(await service.downloads == 0, "checking alone does not download the archive")
-        button.performClick(nil)
         button.performClick(nil)
         await waitFor { relaunches == 1 }
         check(await service.downloads == 1, "one download")

@@ -5,7 +5,7 @@ enum UpdateState: Equatable, Sendable {
     case current(ReleaseVersion)
     case available(UpdateRelease)
     case downloading(Int)
-    case waiting, installing
+    case verifying, waiting, installing, restored
     case failed(UpdateFailure)
 
     var title: String {
@@ -14,56 +14,63 @@ enum UpdateState: Equatable, Sendable {
         case .checking: localized("Проверяем обновления", "Checking for Updates")
         case .current(let version): localized("Версия \(version) актуальна", "Version \(version) Is Up to Date")
         case .available(let release): localized("Обновить до \(release.version)", "Update to \(release.version)")
-        case .downloading(let percent): localized("Загружаем", "Downloading") + " \(percent)%"
-        case .waiting: localized("Обновление готово", "Update Ready")
+        case .downloading(let percent): localized("Загрузка обновления", "Downloading Update") + " \(percent)%"
+        case .verifying: localized("Проверяем файл обновления", "Verifying Update")
+        case .waiting: localized("Обновление ждёт перезапуска", "Update Awaiting Restart")
         case .installing: localized("Установка обновления", "Installing Update")
+        case .restored: localized("Прежняя версия восстановлена", "Previous Version Restored")
         case .failed(let reason):
             switch reason {
-            case .network: localized("Повторить проверку", "Retry Update Check")
-            case .integrity: localized("Ошибка проверки", "Update Not Verified")
-            case .location: localized("Нет доступа к папке", "Folder Not Writable")
-            case .incompatible: localized("Нужна новая macOS", "Newer macOS Required")
-            case .installation: localized("Сбой установки", "Installation Failed")
-            case .relaunch: localized("Не удалось перезапустить", "Relaunch Failed")
-            case .recovery: localized("Проверьте установку", "Check Installation")
+            case .network: localized("Не удалось загрузить обновление", "Update Download Failed")
+            case .integrity: localized("Обновление не прошло проверку", "Update Not Verified")
+            case .location: localized("Нет доступа к папке приложения", "App Folder Not Writable")
+            case .incompatible: localized("Обновление несовместимо с Mac", "Incompatible Update")
+            case .installation: localized("Сбой установки обновления", "Update Installation Failed")
+            case .relaunch: localized("Не удалось перезапустить ShutterKey", "ShutterKey Could Not Restart")
+            case .recovery: localized("Незавершённое обновление", "Incomplete Update")
+            case .timeout: localized("Установка заняла слишком долго", "Update Timed Out")
+            case .busy: localized("Другая копия обновляет ShutterKey", "Another Copy Is Updating")
+            }
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .idle: localized("Источник обновлений · GitHub", "Update source · GitHub")
+        case .current: localized("Установлена последняя версия", "No updates available")
+        case .checking: localized("Запрашиваем версию на GitHub", "Contacting GitHub")
+        case .downloading: localized("Отменить загрузку", "Cancel Download")
+        case .verifying: localized("Отменить обновление", "Cancel Update")
+        case .installing: localized("ShutterKey перезапустится", "ShutterKey will restart")
+        case .restored: localized("Выйдите и снова откройте ShutterKey", "Quit and reopen ShutterKey")
+        case .waiting: localized("Установить позже", "Install Later")
+        case .available: localized("Установить и перезапустить ShutterKey", "Install and restart ShutterKey")
+        case .failed(let reason):
+            switch reason {
+            case .network: localized("Проверить сеть и повторить обновление", "Check your connection and try again")
+            case .location:
+                localized("Перенесите в доступную папку «Программы»", "Move to a writable Applications folder")
+            case .incompatible: localized("Проверьте версию macOS и процессор", "Check the macOS version and processor")
+            case .recovery: localized("Показать резервную копию", "Show Backup in Finder")
+            case .busy: localized("Дождитесь окончания и повторите", "Wait for it to finish and try again")
+            default: localized("Проверить обновления ещё раз", "Check for updates again")
             }
         }
     }
 
     var help: String {
-        switch self {
-        case .idle: localized("Проверить версию на GitHub", "Check the latest release on GitHub")
-        case .current, .checking, .downloading, .installing: title
-        case .waiting:
-            localized(
-                "Обновление начнётся после завершения настройки или авторизации",
-                "Installation will begin after setup or authentication finishes")
-        case .available:
-            localized("Установить обновление и перезапустить ShutterKey", "Install the update and restart ShutterKey")
-        case .failed(let reason):
-            switch reason {
-            case .network: localized("Не удалось загрузить обновление. Повторить", "Download failed. Try again")
-            case .integrity:
-                localized("Обновление не прошло проверку. Проверить ещё раз", "Update verification failed. Check again")
-            case .location:
-                localized(
-                    "Перенесите ShutterKey в доступную для записи папку «Программы»",
-                    "Move ShutterKey to a writable Applications folder")
-            case .incompatible: localized("Обновите macOS и повторите проверку", "Update macOS and try again")
-            case .installation, .relaunch:
-                localized("Прежняя версия сохранена. Повторить проверку", "Previous version retained. Check again")
-            case .recovery:
-                localized(
-                    "Оставьте приложение открытым и проверьте папку «Программы»",
-                    "Keep the app open and check the Applications folder")
-            }
+        if self == .waiting {
+            return localized(
+                "После настройки ShutterKey перезапустится. Нажмите, чтобы отложить.",
+                "ShutterKey will restart after setup. Click to postpone.")
         }
+        return hint
     }
 
     var symbol: String {
         switch self {
-        case .idle, .checking, .downloading, .installing: "arrow.triangle.2.circlepath"
-        case .current: "checkmark.circle.fill"
+        case .idle, .checking, .downloading, .verifying, .installing: "arrow.triangle.2.circlepath"
+        case .current, .restored: "checkmark.circle.fill"
         case .waiting: "clock"
         case .failed: "exclamationmark.triangle"
         case .available: "arrow.down.circle.fill"
@@ -72,15 +79,22 @@ enum UpdateState: Equatable, Sendable {
 
     var animates: Bool {
         switch self {
-        case .checking, .downloading, .installing: true
+        case .checking, .downloading, .verifying, .installing: true
         default: false
         }
     }
 
     var actionable: Bool {
         switch self {
-        case .current, .waiting, .failed(.recovery): false
-        default: !animates
+        case .current, .checking, .installing, .restored: false
+        default: true
+        }
+    }
+
+    var cancellable: Bool {
+        switch self {
+        case .downloading, .verifying, .waiting: true
+        default: false
         }
     }
 }
@@ -102,7 +116,7 @@ enum UpdateCheck {
     }
 
     static func archive(_ release: UpdateRelease, progress: @Sendable (Int) async -> Void) async throws -> Data {
-        let data = try await fetch(release.version.archive, limit: release.size, progress: progress)
+        let data = try await fetch(release.version.archive, limit: release.size, exact: true, progress: progress)
         try release.verifyArchive(data)
         return data
     }
@@ -126,8 +140,8 @@ enum UpdateCheck {
         }
     }
 
-    private static func fetch(
-        _ url: URL, limit: Int, progress: @Sendable (Int) async -> Void = { _ in }
+    static func fetch(
+        _ url: URL, limit: Int, exact: Bool = false, progress: @Sendable (Int) async -> Void = { _ in }
     ) async throws -> Data {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
@@ -142,6 +156,12 @@ enum UpdateCheck {
             let final = http.url, allowed(final)
         else { throw UpdateFailure.network }
         guard http.expectedContentLength <= limit else { throw UpdateFailure.integrity }
+        return try await read(bytes, limit: limit, exact: exact, progress: progress)
+    }
+
+    static func read<Bytes: AsyncSequence>(
+        _ bytes: Bytes, limit: Int, exact: Bool, progress: @Sendable (Int) async -> Void
+    ) async throws -> Data where Bytes.Element == UInt8 {
         var data = Data()
         data.reserveCapacity(limit)
         var lastPercent = 0
@@ -151,13 +171,15 @@ enum UpdateCheck {
             if data.count.isMultiple(of: 16384) {
                 try Task.checkCancellation()
                 let percent = 100 * data.count / limit
-                if percent > lastPercent {
+                if percent > lastPercent && percent < 100 {
                     lastPercent = percent
                     await progress(percent)
                 }
             }
         }
-        guard !data.isEmpty else { throw UpdateFailure.network }
+        try Task.checkCancellation()
+        guard !data.isEmpty, !exact || data.count == limit else { throw UpdateFailure.network }
+        if exact { await progress(100) }
         return data
     }
 

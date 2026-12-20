@@ -2,44 +2,33 @@ import AppKit
 import QuartzCore
 
 @MainActor
-final class UpdateButton: NSButton {
+final class UpdateButton: MenuButton {
     private let label = NSTextField(labelWithString: "")
+    private let hint = NSTextField(labelWithString: "")
     private let symbol = CALayer()
     private var stateValue: UpdateState = .idle
-    private var hovered = false
-    var menuHighlight = false {
-        didSet { if menuHighlight != oldValue { refreshAppearance() } }
-    }
-    private let activate: () -> Void
-    private var selected: Bool {
-        isEnabled && (hovered || isHighlighted || menuHighlight)
-    }
 
     init(activate: @escaping () -> Void) {
-        self.activate = activate
-        super.init(frame: NSRect(x: 0, y: 0, width: 254, height: 24))
-        title = ""
-        isBordered = false
-        setButtonType(.momentaryChange)
-        target = self
-        action = #selector(press)
-        autoresizingMask = .width
+        super.init(height: 42, activate: activate)
         wantsLayer = true
-        symbol.frame = NSRect(x: 15, y: 5, width: 14, height: 14)
+        symbol.frame = NSRect(x: 15, y: 14, width: 14, height: 14)
         symbol.contentsGravity = .resizeAspect
         layer?.addSublayer(symbol)
-        label.font = .menuFont(ofSize: 0)
-        label.frame = NSRect(x: 34, y: 4, width: bounds.width - 44, height: 17)
-        label.autoresizingMask = .width
-        label.lineBreakMode = .byTruncatingTail
-        label.setAccessibilityElement(false)
-        addSubview(label)
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-        addTrackingArea(
-            NSTrackingArea(
-                rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeAlways, .enabledDuringMouseDrag],
-                owner: self, userInfo: nil))
+        addLabel(label, x: 34, y: 4, height: 18, font: .menuFont(ofSize: 0))
+        addLabel(hint, x: 34, y: 23, height: 15, font: .systemFont(ofSize: 11))
+    }
+
+    func alignWithItems(showingCheckmark: Bool) {
+        let x: CGFloat = showingCheckmark ? 48 : 34
+        guard label.frame.minX != x else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        symbol.position.x = x - 14
+        CATransaction.commit()
+        for field in [label, hint] {
+            field.frame.origin.x = x
+            field.frame.size.width = bounds.width - x - 10
+        }
     }
 
     func display(_ value: UpdateState, enabled: Bool) {
@@ -52,6 +41,7 @@ final class UpdateButton: NSButton {
         stateValue = value
         isEnabled = enabled && value.actionable
         label.stringValue = value.title
+        hint.stringValue = value.hint
         setAccessibilityLabel(value.title)
         setAccessibilityHelp(value.help)
         toolTip = value.help
@@ -59,7 +49,8 @@ final class UpdateButton: NSButton {
         refreshRotation()
     }
 
-    private func refreshAppearance() {
+    override func refreshAppearance() {
+        hint.textColor = selected ? .selectedMenuItemTextColor : .secondaryLabelColor
         let color: NSColor
         switch stateValue {
         case .available: color = .controlAccentColor
@@ -104,39 +95,7 @@ final class UpdateButton: NSButton {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        hovered = false
-        refreshAppearance()
         refreshRotation()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        refreshAppearance()
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        super.hitTest(point) == nil ? nil : self
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        hovered = true
-        refreshAppearance()
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        hovered = false
-        refreshAppearance()
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        if selected {
-            NSColor.controlAccentColor.setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 0), xRadius: 6, yRadius: 6).fill()
-        }
-    }
-
-    @objc private func press() {
-        if isEnabled { activate() }
     }
 
     @available(*, unavailable)

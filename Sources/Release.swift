@@ -23,6 +23,8 @@ struct ReleaseVersion: Comparable, CustomStringConvertible, Sendable {
         lhs.parts.lexicographicallyPrecedes(rhs.parts)
     }
 
+    var nextPatch: Self? { Self("\(parts[0]).\(parts[1]).\(parts[2] + 1)") }
+
     var archive: URL {
         URL(string: "https://github.com/wastrel-g/ShutterKey/releases/download/v\(self)/ShutterKey.zip")!
     }
@@ -72,5 +74,5 @@ struct UpdateRelease: Equatable, Sendable {
 }
 
 enum UpdateFailure: Error, Equatable {
-    case network, integrity, location, installation, incompatible, relaunch, recovery
+    case network, integrity, location, installation, incompatible, relaunch, recovery, timeout, busy
 }

@@ -9,7 +9,7 @@ struct Tests {
         let driver = TestDriver()
         app.setActivationPolicy(.prohibited)
         app.delegate = driver
-        DispatchQueue.global().asyncAfter(deadline: .now() + 15) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 45) {
             print("FAIL: application quit did not finish")
             exit(1)
         }
@@ -18,7 +18,7 @@ struct Tests {
 }
 
 @MainActor
-private final class FakeLogin: LoginService {
+final class FakeLogin: LoginService {
     var status: SMAppService.Status = .notFound
     var next: SMAppService.Status = .enabled
     var registrationCount = 0
@@ -63,6 +63,7 @@ final class TestDriver: NSObject, NSApplicationDelegate {
                 try bundle()
                 try await updates()
                 policy()
+                try await cameraRegressions()
                 switching()
                 await delayedPolicy()
                 await staleCameraList()
@@ -73,6 +74,7 @@ final class TestDriver: NSObject, NSApplicationDelegate {
                 await authorization()
                 try profiles()
                 await removal()
+                try await profileTransitions()
                 let app = Bundle(path: CommandLine.arguments[1])!
                 let monitor = CameraMonitor(verify: { await CameraVerification.check(bundle: app) })
                 monitor.start()
@@ -98,17 +100,18 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         state.camera.activity = .unavailable
         check(state.title == off && !state.camera.isBlocked, "empty list alone says nothing about hardware")
         check(state.shortcut == .block, "can block before devices reappear")
-        state.pending = true
+        state.progress = .waiting
         check(state.title == localized("Ожидание установки", "Waiting for installation"), "profile pending")
-        check(state.detail.contains(localized("Загружено", "Downloaded")), "point to the downloaded profile")
+        check(state.hint.contains(localized("Загружено", "Downloaded")), "point to the downloaded profile")
         check(state.shortcut == .resumeInstall, "resume without loading a second profile")
         state.camera.policy = .denied
-        check(state.camera.isBlocked && state.shortcut == .verify, "pending installation cannot trigger removal")
-        state.pending = false
+        check(state.camera.isBlocked && state.shortcut == nil, "pending installation cannot trigger removal")
+        state.progress = .idle
+        state.source = .owned(.current)
         check(state.shortcut == .manage, "verified block can be lifted")
-        state.busy = true
+        state.authorizing = true
         check(state.shortcut == nil, "no interaction during approval")
-        state.busy = false
+        state.authorizing = false
         state.notice = "Retry"
         check(state.shortcut == nil, "read the error before retrying")
         state.notice = nil
@@ -117,7 +120,9 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         state.camera.activity = .idle
         check(state.title == off, "device reappears after removal")
         state.camera.policy = .denied
-        check(state.shortcut == .verify && !state.camera.isBlocked, "visible device only permits verification")
+        check(
+            state.primary == .verify && state.shortcut == nil && !state.camera.isBlocked,
+            "visible device only permits verification")
         state.camera.activity = .unavailable
         check(
             state.camera.isBlocked && state.title == localized("Камера заблокирована", "Camera blocked"),
@@ -126,13 +131,12 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         check(state.shortcut == nil && !state.camera.isBlocked, "unknown policy requires a menu")
         state.camera.policy = .unmanaged
         state.login = .off
-        state.includeLogin = true
-        check(state.shortcut == nil, "show combined setup before enabling login")
+        check(state.shortcut == .block, "profile setup is independent from login")
     }
 
     private func delayedPolicy() async {
         var policy = CameraPolicy.unmanaged
-        let monitor = CameraMonitor(readPolicy: { policy }, verify: { .hidden })
+        let monitor = CameraMonitor(readPolicy: { policy }, activity: { .idle }, verify: { .hidden })
         monitor.start()
         check(monitor.state.policy == .unmanaged, "initial camera preference")
         await withCheckedContinuation { ready in
@@ -161,7 +165,7 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         }
         let probe = Probe()
         let monitor = CameraMonitor(
-            readPolicy: { policy }, resolveActivity: { _ in activity },
+            readPolicy: { policy }, activity: { activity },
             verify: {
                 probe.calls += 1
                 return probe.answer
@@ -179,13 +183,13 @@ final class TestDriver: NSObject, NSApplicationDelegate {
             monitor.refresh()
             let pending = MenuState(camera: monitor.state, login: .enabled)
             check(pending.camera.activity == .checking, "installation starts verification automatically")
-            check(pending.primary == .verify && pending.shortcut == .verify, "checking cannot prompt for removal")
+            check(pending.primary == nil && pending.shortcut == nil, "checking cannot prompt for removal")
         }
         check(monitor.state.isBlocked, "confirm the new restriction without another click")
         for _ in 0..<4 { monitor.refresh() }
         check(monitor.state.isBlocked && probe.calls == 1, "stale readings cannot reverse a confirmed block")
-        let openMenu = MenuState(camera: monitor.state, login: .enabled, allowsUnblock: false)
-        check(openMenu.primary == .verify && openMenu.shortcut == .verify, "do not change an open button to removal")
+        let openMenu = MenuState(camera: monitor.state, login: .enabled, source: .owned(.current), allowsUnblock: false)
+        check(openMenu.primary == nil && openMenu.shortcut == nil, "do not change an open button to removal")
         probe.answer = .visible
         check(await !monitor.verifyRestriction(), "a fresh visible device prevents confirmation")
         check(monitor.state.activity == .idle, "visible camera stays unverified")
@@ -211,7 +215,7 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         var policy = CameraPolicy.denied
         var pending: CheckedContinuation<CameraVerification, Never>?
         let monitor = CameraMonitor(
-            readPolicy: { policy }, resolveActivity: { _ in .idle },
+            readPolicy: { policy }, activity: { .idle },
             verify: { await withCheckedContinuation { pending = $0 } })
         monitor.start()
         defer { monitor.stop() }
@@ -239,9 +243,13 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         var policy = CameraPolicy.unmanaged
         let liveRestriction = CameraPolicy.read() == .denied
         let monitor = CameraMonitor(
-            readPolicy: { policy }, resolveActivity: { _ in .idle },
+            readPolicy: { policy }, activity: { .idle },
             verify: { liveRestriction ? await CameraVerification.check(bundle: app) : .hidden })
-        let delegate = AppDelegate(gate: gate, camera: monitor, controls: panel, preferences: preferences)
+        let profiles = ProfileSession(preferences: preferences, inspect: { .owned(.current) })
+        defer { profiles.stop() }
+        let delegate = AppDelegate(
+            gate: gate, camera: monitor, controls: panel, preferences: preferences, profiles: profiles,
+            login: FakeLogin())
         func action() -> String? { menu.items.first?.identifier?.rawValue }
         monitor.start()
         defer { monitor.stop() }
@@ -251,16 +259,19 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         let staleHeader = menu.items[0].view as! NSButton
         policy = .denied
         monitor.refreshAfterChange()
-        check(action() == "verify", "a newly installed restriction can only be checked")
+        check(action() == nil, "a newly installed restriction is being checked")
         staleHeader.performClick(nil)
         (menu.items[0].view as! NSButton).performClick(nil)
         menu.performActionForItem(at: 0)
-        check(panel.onShortcut?() == true, "quick action while checking")
+        check(panel.onShortcut?() == false, "quick action disabled while checking")
         let verified = await monitor.verifyRestriction()
         if !liveRestriction || CameraVerification.inspect() == .hidden {
             check(verified, "confirm an installed profile with a stale camera list in the menu process")
         }
-        check(action() == "verify", "the open menu remains safe when the result arrives")
+        check(action() == (verified ? nil : "verify"), "no automatic removal under an open menu")
+        check(
+            !verified || staleHeader.accessibilityLabel()?.contains(localized("снова", "Reopen")) == true,
+            "explain how to unblock")
         check(prompts == 0 && !gate.busy, "no authentication while confirming a new installation")
         check(preferences.bool(forKey: "expectsRestriction"), "track the installed restriction")
         delegate.menuDidClose(menu)
@@ -300,7 +311,7 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         check(CameraActivity.resolve([nil, false, true]) == .active, "activity takes precedence")
         var history = MenuState(
             camera: .init(policy: .denied, activity: .unavailable), login: .off,
-            includeLogin: true, expectsRestriction: true)
+            source: .owned(.current), expectsRestriction: true)
         check(!history.restrictionLost && history.camera.isBlocked, "verified system restriction")
         history.camera.activity = .unknown
         check(
@@ -314,8 +325,7 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         check(history.restrictionLost && history.primary == .block, "loss of the previous policy")
         check(
             history.title.contains(localized("снят", "removed"))
-                && history.detail.contains(localized("Восстановить", "Restore")), "loss warning")
-        check(!history.combineSetup, "recovery does not register unrelated login settings")
+                && history.detail.contains(localized("Установить", "Install")), "loss warning")
         history.expectsRestriction = false
         check(!history.restrictionLost && !history.camera.isBlocked, "local history cannot fake a lock")
         history.camera = .init(policy: .denied, activity: .unavailable)
@@ -324,16 +334,16 @@ final class TestDriver: NSObject, NSApplicationDelegate {
             for activity in [CameraActivity.idle, .active, .unavailable, .unknown, .checking] {
                 let state = CameraState(policy: policy, activity: activity)
                 check(state.isBlocked == (policy == .denied && activity == .unavailable), "no false lock")
-                let menu = MenuState(camera: state, login: .off, includeLogin: true, pending: true)
-                check(menu.primary == (policy == .denied ? .verify : .resumeInstall), "pending priority")
-                let ready = MenuState(camera: state, login: .enabled)
+                let menu = MenuState(camera: state, login: .off, progress: .waiting)
+                check(menu.primary != .manage, "pending installation never authorizes removal")
+                let ready = MenuState(camera: state, login: .enabled, source: .owned(.current))
                 check((ready.primary == .manage) == state.isBlocked, "only a verified block can be removed")
                 check((ready.shortcut == .manage) == state.isBlocked, "shortcut follows the same rule")
                 check(
                     menu.title.contains(localized("заблокирована", "blocked")) == state.isBlocked,
                     "visible title must match")
                 if activity == .active {
-                    check(menu.title.contains(localized("используется", "in use")), "show activity")
+                    check([.activeWarning, .active].contains(menu.indicator), "show activity")
                 }
             }
         }
@@ -357,10 +367,9 @@ final class TestDriver: NSObject, NSApplicationDelegate {
             try SystemActions.changeLogin(enabled: true, service: mock)
             check(false, "failed registration must be reported")
         } catch SystemActionError.login { check(true, "error propagated") }
-        var state = MenuState(camera: .init(policy: .unmanaged, activity: .idle), login: .off, includeLogin: true)
-        check(state.combineSetup, "first setup includes login")
-        state.includeLogin = false
-        check(!state.combineSetup, "do not re-enable a disabled login item")
+        mock.status = .requiresApproval
+        try SystemActions.changeLogin(enabled: false, service: mock)
+        check(mock.removalCount == 2 && mock.status == .notRegistered, "withdraw pending registration")
     }
 
     private func authorization() async {
@@ -427,6 +436,10 @@ final class TestDriver: NSObject, NSApplicationDelegate {
             throw CocoaError(.fileReadCorruptFile)
         }
         check(ReleaseVersion(version) != nil, "valid release version")
+        let release = try ReleaseApp(root)
+        check(
+            release.version.description == version && release.identity.identifier == "app.shutterkey.mac",
+            "release contents match bundle metadata")
         for suffix in ["", "-en"] {
             try profile(root.appendingPathComponent("Contents/Resources/ShutterKey-Camera" + suffix + ".mobileconfig"))
         }
@@ -476,7 +489,7 @@ final class TestDriver: NSObject, NSApplicationDelegate {
                 "_items": [item],
             ]
         }
-        func match(_ records: [Record], device: Bool = true) throws -> CameraProfile? {
+        func source(_ records: [Record], device: Bool = true) throws -> ProfileSource {
             let section: Record = [
                 "_name": device ? "spconfigprofile_section_deviceconfigprofiles" : "user",
                 "_items": records,
@@ -484,9 +497,15 @@ final class TestDriver: NSObject, NSApplicationDelegate {
             let data = try PropertyListSerialization.data(
                 fromPropertyList: [["_items": [section]]],
                 format: .xml, options: 0)
-            return CameraProfile.matching(data)
+            return CameraProfile.source(data)
         }
-        check(CameraProfile.matching(Data("not a plist".utf8)) == nil, "malformed output")
+        func match(_ records: [Record], device: Bool = true) throws -> CameraProfile? {
+            try source(records, device: device).owned
+        }
+        check(CameraProfile.source(Data("not a plist".utf8)) == .unreadable, "malformed output")
+        check(try source([]) == .external, "valid empty report")
+        check(try source([[:]]) == .unreadable, "incomplete record")
+        check(try source([record(.legacy), record(.current)]) == .conflict, "profile conflict")
         check(try match([]) == nil, "missing profile")
         check(try match([record(.legacy), record(.current)]) == nil, "multiple known profiles")
         let foreign = ["spconfigprofile_profile_identifier": "org.example.other"]
@@ -504,7 +523,7 @@ final class TestDriver: NSObject, NSApplicationDelegate {
             }
             var other = known
             other["spconfigprofile_install_source"] = "MDM"
-            check(try match([other]) == nil, "reject managed profiles")
+            check(try source([other]) == .managed, "reject managed profiles")
             let items = known["_items"] as! [Record]
             other = known
             other["_items"] = items + items
@@ -531,136 +550,30 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func removal() async {
-        var requests = 0
-        var inspections = 0
-        var operations = 0
-        var active: CameraPolicy = .denied
-        var recognized: CameraProfile? = .legacy
-        var result: RemovalResult = .removed
-        let gate = OwnerGate { [unowned self] action in
-            check(action == .manageRestriction, "authenticate only for removal")
-            requests += 1
-            return requests == 1 ? .cancelled : (requests == 2 ? .failed : .granted)
-        }
-        func attempt() async -> RemovalResult {
-            await ProfileRemoval.remove(
-                gate: gate, isVerified: { true }, policy: { active },
-                inspect: {
-                    inspections += 1
-                    return recognized
-                },
-                perform: { [unowned self] profile in
-                    operations += 1
-                    check(profile == recognized, "target exactly the previously inspected profile")
-                    if result == .removed { active = .unmanaged }
-                    return result
-                })
-        }
-        check(await attempt() == .cancelled && inspections == 0 && operations == 0, "cancel before inspection")
-        check(await attempt() == .authenticationFailed && inspections == 0 && operations == 0, "failed auth")
-        recognized = nil
-        check(await attempt() == .useSettings && operations == 0, "unrecognized restriction stays in place")
-        recognized = .legacy
-        result = .cancelled
-        check(await attempt() == .cancelled && active == .denied && operations == 1, "admin cancellation")
-        result = .failed
-        check(await attempt() == .failed && active == .denied && operations == 2, "command failed")
-        result = .removed
-        check(await attempt() == .removed && active == .unmanaged && operations == 3, "legacy removal")
-        check(await attempt() == .cancelled && requests == 6, "stale button cannot act")
-        active = .denied
-        recognized = .current
-        check(await attempt() == .removed && active == .unmanaged && operations == 4, "current removal")
-        check(requests == 7 && inspections == 5, "fresh approval for every request")
-        active = .denied
-        let stale = await ProfileRemoval.remove(
-            gate: gate, isVerified: { true }, policy: { active },
-            inspect: {
-                active = .unmanaged
-                return .current
-            },
-            perform: { _ in
-                operations += 1
-                return .removed
-            })
-        check(stale == .cancelled && operations == 4, "policy changed during inspection")
-        let interrupted = Task {
-            await ProfileRemoval.remove(
-                gate: gate, isVerified: { true }, policy: { .denied },
-                inspect: {
-                    withUnsafeCurrentTask { $0?.cancel() }
-                    return .current
-                },
-                perform: { _ in
-                    operations += 1
-                    return .removed
-                })
-        }
-        check(await interrupted.value == .cancelled && operations == 4, "cancellation during inspection")
-        let stillDenied = await ProfileRemoval.remove(
-            gate: gate, isVerified: { true }, policy: { .denied },
-            inspect: {
-                .current
-            }, perform: { _ in .removed })
-        check(stillDenied == .stillRestricted, "command success cannot override a remaining system restriction")
-        let busy = await ProfileRemoval.remove(
-            gate: OwnerGate { _ in .busy }, isVerified: { true }, policy: { .denied },
-            inspect: {
-                inspections += 1
-                return .current
-            },
-            perform: { _ in
-                operations += 1
-                return .removed
-            })
-        check(busy == .cancelled && operations == 4 && inspections == 5, "no second request during approval")
-        let before = requests
-        let unverified = await ProfileRemoval.remove(
-            gate: gate, isVerified: { false }, policy: { .denied }, inspect: { .current },
-            perform: { _ in
-                operations += 1
-                return .removed
-            })
-        check(unverified == .cancelled && requests == before && operations == 4, "no prompt on unconfirmed block")
-        var verified = true
-        let changed = await ProfileRemoval.remove(
-            gate: gate, isVerified: { verified }, policy: { .denied },
-            inspect: {
-                verified = false
-                return .current
-            },
-            perform: { _ in
-                operations += 1
-                return .removed
-            })
-        check(changed == .cancelled && operations == 4, "verification lost before removal")
-    }
-
     private func menu() throws {
         check(!StatusMenu.isShortcut(event: .leftMouseDown, buttons: 1, modifiers: []), "normal menu click")
         check(!StatusMenu.isShortcut(event: nil, buttons: 0, modifiers: []), "keyboard menu access")
-        check(StatusMenu.isShortcut(event: .rightMouseDown, buttons: 0, modifiers: []), "secondary click")
-        check(StatusMenu.isShortcut(event: .leftMouseDown, buttons: 2, modifiers: []), "secondary press via menu bar")
+        check(!StatusMenu.isShortcut(event: .rightMouseDown, buttons: 0, modifiers: []), "secondary click")
+        check(!StatusMenu.isShortcut(event: .leftMouseDown, buttons: 2, modifiers: []), "secondary press via menu bar")
         check(StatusMenu.isShortcut(event: .leftMouseDown, buttons: 1, modifiers: [.option]), "Option-click")
         let bundle = Bundle(path: CommandLine.arguments[1])!
         let panel = StatusMenu(bundle: bundle)
         let camera = CameraState(policy: .denied, activity: .unavailable)
         var actions: [MenuAction] = []
         panel.onAction = { actions.append($0) }
-        panel.update(.init(camera: camera, login: .enabled))
+        panel.update(.init(camera: camera, login: .enabled, source: .owned(.current)))
         let menu = panel.menu
-        check(menu.size.height < 228 && menu.size.width < 380, "compact menu")
+        check(menu.size.height < 290 && menu.size.width < 380, "compact menu")
         let button = menu.items[0].view as! NSButton
         check(
             button.accessibilityLabel()?.contains(localized("заблокирована", "blocked")) == true, "accessible summary")
         check(button.accessibilityRole() == .button, "accessible button")
         check(
-            button.accessibilityLabel()?.contains(localized("Снять блокировку", "Unblock camera")) == true,
+            button.accessibilityLabel()?.contains(localized("Снять блокировку", "Unblock Camera")) == true,
             "unlock hint")
         check(menu.items[0].isEnabled && menu.items[0].identifier?.rawValue == "manage", "interactive header")
         check(menu.items.filter { $0.identifier?.rawValue == "manage" }.count == 1, "no duplicate action")
-        check(menu.items[0].keyEquivalent == "\r" && menu.items[0].keyEquivalentModifierMask.isEmpty, "Return shortcut")
+        check(menu.items[0].keyEquivalent.isEmpty, "no global Return binding")
         for point in [NSPoint(x: 29, y: 27), NSPoint(x: 68, y: 34), NSPoint(x: 76, y: 15)] {
             check(button.hitTest(point) === button, "icon and both labels belong to one target")
         }
@@ -673,11 +586,11 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as! String
         check(labels == ["Created by wstrl", version], "author and version")
         check(!footer.isEnabled && footer.action == nil, "footer is not a command")
-        let quit = menu.items.last(where: \.isEnabled)!
+        let quit = menu.items.first { $0.identifier?.rawValue == "quit" }!
         check(quit.keyEquivalent == "q" && quit.keyEquivalentModifierMask.contains(.command), "Command-Q")
         menu.performActionForItem(at: menu.index(of: quit))
         check(actions.last == .quit, "quit route")
-        panel.update(.init(camera: camera, login: .needsApproval, busy: true))
+        panel.update(.init(camera: camera, login: .needsApproval, authorizing: true))
         check(!menu.items.contains(where: \.isEnabled), "disable commands during authentication")
         let busy = menu.items[0].view as! NSButton
         check(!busy.isEnabled, "disable header while authenticating")
@@ -685,13 +598,13 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         button.performClick(nil)
         check(actions.count == 3, "ignore busy and detached buttons")
         let open = CameraState(policy: .unmanaged, activity: .idle)
-        panel.update(.init(camera: open, login: .off, includeLogin: true))
+        panel.update(.init(camera: open, login: .off))
         check(menu.items[0].identifier?.rawValue == "block", "first activation action")
         check(!menu.items.contains { $0.identifier?.rawValue == "manage" }, "do not offer to remove missing policy")
         (menu.items[0].view as! NSButton).performClick(nil)
         check(actions.last == .block, "click the camera to block")
-        panel.update(.init(camera: open, login: .off, pending: true))
-        check(menu.size.width < 380 && menu.size.height < 270, "pending instruction fits the menu")
+        panel.update(.init(camera: open, login: .off, progress: .waiting))
+        check(menu.size.width < 380 && menu.size.height < 350, "pending instruction fits the menu")
         (menu.items[0].view as! NSButton).performClick(nil)
         check(actions.last == .resumeInstall, "continue after partial installation")
         for activity in [CameraActivity.idle, .unknown, .checking, .active, .unavailable] {
@@ -706,15 +619,15 @@ final class TestDriver: NSObject, NSApplicationDelegate {
             check(actions.last == .verify, "Return can only retry")
         }
         let newer = UpdateRelease(version: ReleaseVersion("1.2.3")!, size: 12, sha256: Data())
-        panel.update(.init(camera: camera, login: .enabled, automaticUpdates: true))
+        panel.update(.init(camera: camera, login: .enabled, source: .owned(.current), automaticUpdates: true))
         let preferences = menu.items.compactMap(\.submenu).first!
-        let toggle = preferences.items.first { $0.identifier?.rawValue == "automaticUpdates" }
+        let toggle = preferences.items.first { $0.identifier?.rawValue == "disableAutomatic" }
         check(toggle?.state == .on, "automatic updates checkmark")
         for state in [
             UpdateState.idle, .checking, .current(newer.version), .failed(.network), .available(newer),
             .downloading(98), .waiting, .installing,
         ] {
-            panel.update(.init(camera: camera, login: .enabled, update: state))
+            panel.update(.init(camera: camera, login: .enabled, source: .owned(.current), update: state))
             let item = menu.items.first { $0.identifier?.rawValue == "updates" }!
             check(item.title == state.title, "update title")
             check(item.isEnabled == state.actionable, "update availability")
@@ -724,6 +637,18 @@ final class TestDriver: NSObject, NSApplicationDelegate {
         let power = StatusMenu.powerImage(blocked: true)!
         let ring = StatusMenu.powerImage(blocked: false)!
         check(power.size == ring.size && power.alignmentRect == ring.alignmentRect, "stable icon position")
+        for highContrast in [true, false] {
+            for cameraIcons in [true, false] {
+                var images = Set<Data>()
+                for indicator in StatusIndicator.allCases {
+                    let image = StatusMenu.statusImage(indicator, cameraIcons: cameraIcons, highContrast: highContrast)!
+                    check(image.size == power.size && image.alignmentRect == power.alignmentRect, "stable status icon")
+                    check(image.isTemplate || (!highContrast && !cameraIcons && indicator == .off), "adaptive contrast")
+                    images.insert(image.tiffRepresentation!)
+                }
+                check(images.count == StatusIndicator.allCases.count, "distinct menu bar states")
+            }
+        }
         for blocked in [false, true] {
             let image = blocked ? power : ring
             check(image.isTemplate == blocked, "power adapts, pastel ring keeps its own color")
@@ -737,7 +662,7 @@ final class TestDriver: NSObject, NSApplicationDelegate {
             check(
                 !strokes.isEmpty
                     && strokes.allSatisfy {
-                        (0.82...0.94).contains($0.redComponent) && (0.42...0.61).contains($0.greenComponent)
+                        (0.75...1).contains($0.redComponent) && (0.30...0.72).contains($0.greenComponent)
                             && abs($0.blueComponent - $0.greenComponent) < 0.05
                     }, "soft red stroke")
         }

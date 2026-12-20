@@ -34,17 +34,12 @@ private final class Checker: NSObject, NSApplicationDelegate, WKUIDelegate, WKSc
         print("AVFoundation: \(count) video devices, default present: \(defaultFound)")
         guard count == 0, !defaultFound else { exit(1) }
 
-        var address = CMIOObjectPropertyAddress(
-            mSelector: UInt32(kCMIOHardwarePropertyDevices),
-            mScope: UInt32(kCMIOObjectPropertyScopeGlobal), mElement: UInt32(kCMIOObjectPropertyElementMain))
-        var bytes: UInt32 = 0
-        let result = CMIOObjectGetPropertyDataSize(CMIOObjectID(kCMIOObjectSystemObject), &address, 0, nil, &bytes)
-        guard result == noErr else {
-            print("Core Media I/O status:", result)
+        guard let inventory = CameraInventory.read(), !inventory.unknown else {
+            print("Inconclusive: could not classify every video device.")
             exit(2)
         }
-        print("Core Media I/O device list bytes:", bytes)
-        guard bytes == 0 else { exit(1) }
+        print("Core Media I/O video inputs:", inventory.inputs.count)
+        guard inventory.inputs.isEmpty else { exit(1) }
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()

@@ -6,8 +6,10 @@ struct ShutterKeyApp {
         if CommandLine.arguments.dropFirst().elementsEqual([CameraVerification.argument]) {
             exit(CameraVerification.inspect().rawValue)
         }
-        let application = NSApplication.shared
-        let delegate = AppDelegate()
+        let launch: UpdateLaunch?
+        do { launch = try UpdateLaunch.pending() } catch { exit(EXIT_FAILURE) }
+        let application = MenuApplication.shared
+        let delegate = AppDelegate(launch: launch)
         application.setActivationPolicy(.accessory)
         application.delegate = delegate
         withExtendedLifetime(delegate) { application.run() }

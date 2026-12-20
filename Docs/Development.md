@@ -12,47 +12,55 @@ open "$HOME/Applications/ShutterKey.app"
 
 Local builds target the current CPU. The default installation directory is `~/Applications`. The installer refuses to overwrite an existing app. To update a source build, quit ShutterKey and replace the previous copy with `build/ShutterKey.app`. Keep the camera profile installed.
 
-## Tests
+## Checks
 
 | Command | Coverage |
 | --- | --- |
-| `make test` | Both languages, menu actions, authentication, cancellation, profile validation, release metadata and signature checks on temporary copies |
 | `make lint` | Swift formatting and lint rules |
-| `make preview MODE=locked` | Interactive menu with no active commands. Other modes are `free`, `pending`, `busy`, `lost`, `checking` and `unverified` |
+| `make test` | Both languages, camera state, login consent, simulated authentication and profile removal, update transitions, deadlines and code signatures |
+| `make test-menu` | Local keyboard and mouse events in a live status menu, focus, layout stability, progress animation and reduced motion |
+| `make test-update` | Disposable app bundles, invalid resources, overlapping replacements, early exit, timeout, rollback and recovery in another process |
+| `make package` | Universal ZIP and DMG with Finder layout checks |
+| `make test-package` | Final archive comparison and fixtures with stale versions, mismatched profiles and different app contents |
+| `make check-release` | Published manifest, update signature, all checksums, architectures and app contents in both archives |
+| `make preview MODE=locked` | Interactive menu with simulated data |
 | `make docs` | Render the README headers and menu previews |
-| `make check-camera` | Check an existing restriction with a separate AVFoundation, Core Media I/O and WebKit client |
-| `make test-menu` | Open a temporary menu on an idle desktop and confirm the update row changes in place |
-| `make test-update` | Replace and relaunch disposable apps, including failed launches and invalid archives |
-| `make check-release` | Verify the public update manifest, version, ZIP size and SHA-256 digest |
 
-The default tests use simulated authentication and profile removal. They do not install profiles, change login items or request video access. The optional camera check requires a managed camera restriction. It requests video from a local page without recording. It exits with 0 when the tested clients see no camera or stream, 1 when a device or stream is available and 2 when the check is inconclusive.
+The standard tests use disposable preferences and do not install profiles, change login items or request video. Use an idle graphical session for menu tests, relaunch tests and previews. The test harness posts events only to its own process. The [workflow](../.github/workflows/checks.yml) runs tests on Apple Silicon and Intel, builds both slices and checks the published files. The desktop suite can be selected on a manual run.
 
-## Profile changes
+Preview modes include `free`, `active`, `warning`, `unknown`, `checking`, `confirmed`, `visible`, `unverified`, `lost`, `pending`, `expired`, `removing`, `delayed`, `managed`, `login`, `authorizing`, `locked-id`, `searching`, `current`, `available`, `long`, `downloading`, `verifying`, `waiting`, `installing`, `offline`, `failed` and `recovery`.
 
-Core Media I/O can keep reporting devices that were visible when a process started. When macOS enforces the restriction, ShutterKey invokes its own executable with `--verify-camera` to read the current policy and device count before starting AppKit. The process opens no capture session. A missing result, a timeout or a visible device leaves the block unconfirmed.
+### Device tests
 
-The menu tests simulate installation while the original process still sees an idle camera. On a restricted Mac they also run the bundled executable against the actual policy. The open menu must offer only a status check until it is reopened with a confirmed block.
+Use a dedicated Mac for profile installation and removal. Check Open at Login separately. Test enrollment, Touch ID lockout, user cancellation and administrator cancellation. Repeat with an active call, a virtual input, external cameras and an output-only video device. Check wake, session changes and the menu with VoiceOver. Record the OS build, architecture and language.
+
+Run `make check-camera` only with an existing enforced restriction. A separate client checks AVFoundation, Core Media I/O and WebKit. It requests video from a local page without recording. Exit status 0 means the tested clients saw no camera or stream, 1 means a device or stream was available and 2 means the check was inconclusive.
+
+## Camera state
+
+The menu process observes managed preferences and video inputs. Camera drivers run off the main thread. The policy watchdog runs every 30 seconds. A confirmation expires after two minutes. Wake, session changes and explicit rechecks invalidate the prior result.
+
+Core Media I/O can keep reporting old devices after a profile change. A fresh copy of the executable runs with `--verify-camera` before AppKit starts. It requires the managed Boolean restriction before and after reading the inventory. Both processes count video inputs, ignore confirmed output-only devices and reject unknown stream directions. The helper opens no capture session.
+
+An enforced restriction alone cannot identify its owner. ShutterKey only offers removal for a single matching manual device profile. It checks the policy, camera state and profile identity before authentication and checks again before invoking the fixed administrator command. A pending installation survives restart. Its eight-minute reminder cannot authorize an update.
 
 ## In-app updates
 
-The app fetches `ShutterKey.update.json` from the latest stable release on GitHub. It verifies the Ed25519 signature with the public key in `Info.plist`. The signed data includes the bundle identifier, archive name, version, size and SHA-256 digest. The archive URL is built from the validated version. The updater accepts HTTPS connections to GitHub and its release asset hosts.
+The signed manifest binds the bundle identifier, archive name, version, byte count and SHA-256 digest. The client verifies its Ed25519 signature with the public key in `Info.plist`. The ZIP URL comes from the validated version. The updater restricts redirects to HTTPS on GitHub and its release asset hosts. A manual offer is refreshed after the menu closes or after five minutes. Changing the offer requires a new selection.
 
-The archive must match the signed size and digest before extraction. ShutterKey checks the app identifier, executable, version, build number, minimum macOS version and code signature. It exchanges the bundles on the same volume and asks Launch Services to open the new copy. The old process exits only after the new instance finishes launching. A launch failure triggers a rollback. This requires write access to the installation directory.
+Before exchange, the installer validates the code seal, version, build, architecture, minimum operating system, future update key and both profile resources. It holds an exclusive lock on the installation directory. The private sibling directory `.ShutterKey.app.update` stores a journal and the other copy on the same volume. A transaction ID selects a directory inside it. The journal cannot supply an arbitrary installation path.
 
-Automatic checks are opt-in. The app checks when enabled, then daily, with an earlier retry after a network error. Turning the setting off cancels scheduled checks and background downloads. Authentication and profile setup take precedence over restarting.
+The new process signals readiness after the menu and camera monitor start. The old process checks the new PID and bundle identities before committing. A timeout or early failure starts rollback only when the installed and staged identities still match. If either copy changed, the app leaves both in place. Recovery checks the identities and code signatures again after owner authentication. The restored app retires the journal after launch.
 
 ## Distribution
 
-Run `make package` on macOS with Python 3 and pip. The packaging script fetches two [pinned packages](../Tools/installer-requirements.txt) into a temporary directory to set up the Finder view. No Python code ships inside the app.
+1. Increment both version fields in [Info.plist](../Resources/Info.plist). Run `make lint`, `make test`, `make test-menu` and `make test-update`.
+2. Run `make package` for an ad hoc build. Packaging uses Python 3 and pip to fetch two [pinned packages](../Tools/installer-requirements.txt) into a temporary directory for the Finder layout. Python does not ship with the app.
+3. For an Apple-notarized build, use `make notarized-package SIGN_IDENTITY="Developer ID Application: …" NOTARY_PROFILE="…"` with an existing [Developer ID Application certificate](https://developer.apple.com/help/account/certificates/create-developer-id-certificates) and a local [notarytool keychain profile](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow). The packaging tool submits and staples the app before producing the final ZIP, then submits and staples the signed DMG. Verify the first launch from Applications in a clean account.
+4. Run `make test-package`. For notarized artifacts set `RELEASE_MODE=notarized` on this and the following checks. This adds ticket, Gatekeeper and distribution policy checks.
+5. On the publisher's Mac, run `make sign-update`. It validates the final archives before accessing the signing key, signs the manifest and refreshes the checksums. Rebuild and sign again if any release artifact changes.
+6. Create a draft release tagged `vMAJOR.MINOR.PATCH`. Attach `ShutterKey.dmg`, `ShutterKey.zip`, `ShutterKey.update.json` and `SHA256SUMS` from `build/dist`. Publish after checking the draft. Run `make check-release` to validate the public downloads.
 
-The command builds both architectures, verifies the app extracted from each archive and writes `ShutterKey.dmg`, `ShutterKey.zip` and `SHA256SUMS` to `build/dist`. The default signature is ad hoc. Developer ID signing accepts `SIGN_IDENTITY` as a make variable. [Notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) is separate. If the artifacts change after signing or stapling, regenerate the checksums.
+Building, installing and testing require no access to the publisher's private key. A fork needs its own release URLs and signing key. Run `make create-release-key` once for a new project and put only the printed public key in `ShutterKeyUpdatePublicKey`. The private key stays in the macOS login keychain. Existing clients require a transition update signed with the previous key to accept a replacement.
 
-The release signing key belongs to the publisher. Building, installing and testing do not require access to this key. The signing tool uses the macOS login keychain. A fork needs its own release URLs and signing key. Run `make create-release-key` once for a new project and put only the printed public key in `ShutterKeyUpdatePublicKey`. Keep the private key secure. Losing it prevents existing installations from accepting further in-app updates.
-
-For a release, increment both version fields in [Info.plist](../Resources/Info.plist). Run `make lint`, `make test-menu`, `make test-update` and `make package`. Run `make sign-update` on the publisher's Mac after all archives are final. This signs the update manifest and refreshes the checksums. Create a GitHub release with a tag in the form `vMAJOR.MINOR.PATCH`. Upload `ShutterKey.dmg`, `ShutterKey.zip`, `ShutterKey.update.json` and `SHA256SUMS` before publishing. Run `make check-release` after publication.
-
-Verify downloads from the directory containing all four files.
-
-```sh
-shasum -a 256 -c SHA256SUMS
-```
+To verify a set of downloaded files locally, place all four in the same directory and run `shasum -a 256 -c SHA256SUMS`.
