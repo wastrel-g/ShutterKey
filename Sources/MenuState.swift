@@ -2,7 +2,7 @@ import Foundation
 
 enum MenuAction: String {
     case block, resumeInstall, reopenProfile, verify, manage, login, approveLogin
-    case cameraSettings, screenTime, updates, quit, dismiss
+    case cameraSettings, screenTime, updates, automaticUpdates, quit, dismiss
 }
 
 struct MenuState {
@@ -14,6 +14,7 @@ struct MenuState {
     var notice: String?
     var expectsRestriction = false
     var update: UpdateState = .idle
+    var automaticUpdates = false
     var allowsUnblock = true
 
     var restrictionLost: Bool {

@@ -22,21 +22,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var notice: String?
     private var tracking = false
     private var openedBlocked = false
-    private var update: UpdateState = .idle
+    private let updates: UpdateController
 
     init(
         gate: OwnerGate = OwnerGate(), camera: CameraMonitor = CameraMonitor(),
-        controls: StatusMenu = StatusMenu(), preferences: UserDefaults = .standard
+        controls: StatusMenu = StatusMenu(), preferences: UserDefaults = .standard,
+        updates: UpdateController? = nil
     ) {
         self.gate = gate
         self.camera = camera
         self.controls = controls
         self.preferences = preferences
+        self.updates = updates ?? UpdateController(preferences: preferences)
         super.init()
         controls.menu.delegate = self
         controls.onAction = { [weak self] action in self?.perform(action) }
         controls.onShortcut = { [weak self] in
-            guard let self, !self.busy else { return false }
+            guard let self, !self.busy, !self.updates.installing else { return false }
             let displayed = self.state.shortcut
             self.camera.refresh()
             guard let action = self.state.shortcut, action == displayed else { return false }
@@ -44,6 +46,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return true
         }
         camera.onChange = { [weak self] value in self?.receive(value) }
+        self.updates.canInstall = { [weak self] in
+            guard let self else { return false }
+            return !self.busy && !self.gate.busy && (self.pendingUntil ?? .distantPast) <= Date()
+        }
+        self.updates.onChange = { [weak self] value in
+            guard let self, self.tracking else { return }
+            self.controls.displayUpdate(value, enabled: !self.busy)
+        }
+        self.updates.onRelaunch = { [weak self] in
+            guard let self, self.updates.installing else { return }
+            self.approvedQuit = true
+            NSApp.terminate(nil)
+            self.approvedQuit = false
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -52,6 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         controls.attach(to: item)
         camera.start()
         receive(camera.state)
+        updates.scheduleNextCheck()
 
         let workspace = NSWorkspace.shared.notificationCenter
         for event in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
@@ -75,8 +92,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         MenuState(
             camera: camera.state, login: .current,
             includeLogin: !preferences.bool(forKey: "loginConfigured"),
-            pending: (pendingUntil ?? .distantPast) > Date(), busy: busy, notice: notice,
-            expectsRestriction: expectsRestriction, update: update,
+            pending: (pendingUntil ?? .distantPast) > Date(), busy: busy || updates.installing, notice: notice,
+            expectsRestriction: expectsRestriction, update: updates.state, automaticUpdates: updates.automatic,
             allowsUnblock: !tracking || openedBlocked)
     }
 
@@ -113,10 +130,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showMenu() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !self.tracking, !self.busy else { return }
-            self.controls.show()
-        }
+        guard !tracking, !busy, !updates.installing else { return }
+        controls.show()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -132,20 +147,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // A button under the pointer must never turn into an unblock action.
         openedBlocked = camera.state.isBlocked
         tracking = true
+        updates.menuWillOpen()
         if !preferences.bool(forKey: "shownMenu") { preferences.set(true, forKey: "shownMenu") }
+    }
+
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        controls.highlightUpdate(item)
     }
 
     func menuDidClose(_ menu: NSMenu) {
         tracking = false
         openedBlocked = false
         item?.menu = nil
-        if update == .current { update = .idle }
+        updates.menuDidClose()
     }
 
     private func perform(_ action: MenuAction) {
-        guard !busy else { return }
-        notice = nil
-        camera.refresh()
+        guard !busy, !updates.installing else { return }
+        if action != .updates {
+            notice = nil
+            camera.refresh()
+        }
         let current = state
         switch action {
         case .quit:
@@ -178,30 +200,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             SMAppService.openSystemSettingsLoginItems()
         case .cameraSettings: open(.camera)
         case .screenTime: open(.screenTime)
-        case .updates: checkForUpdates()
+        case .automaticUpdates:
+            updates.setAutomatic(!updates.automatic)
+        case .updates: updates.activate()
         case .dismiss: break
-        }
-    }
-
-    private func checkForUpdates() {
-        if case .available(let version) = update {
-            if NSWorkspace.shared.open(version.download) {
-                update = .idle
-            } else {
-                notice = localized("Не удалось открыть браузер", "Could not open the browser")
-                showMenu()
-            }
-            return
-        }
-        guard update != .checking,
-            let value = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-            let version = ReleaseVersion(value)
-        else { return }
-        update = .checking
-        showMenu()
-        Task {
-            update = await UpdateCheck.check(current: version)
-            if tracking { controls.update(state) }
         }
     }
 
@@ -288,7 +290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if approvedQuit || SystemActions.isEndingSession(NSAppleEventManager.shared().currentAppleEvent) {
             return .terminateNow
         }
-        guard !busy else { return .terminateCancel }
+        guard !busy, !updates.installing else { return .terminateCancel }
         // Retry after authentication to avoid the nested run loop of terminateLater.
         authorize(.quit) { [weak self] in
             guard let self else { return }
@@ -300,6 +302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updates.stop()
         camera.stop()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }

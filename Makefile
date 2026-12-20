@@ -47,8 +47,8 @@ install: verify
 run: verify
 	open "$(APP)"
 
-$(BUILD)/tests: $(LIB) Tests/Tests.swift Makefile | $(BUILD)
-	$(SWIFT) $(FLAGS) $(LIB) Tests/Tests.swift -o "$@"
+$(BUILD)/tests: $(LIB) Tests/Tests.swift Tests/UpdateTests.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) $(LIB) Tests/Tests.swift Tests/UpdateTests.swift -o "$@"
 
 test: verify $(BUILD)/tests
 	$(BUILD)/tests "$(APP)" -AppleLanguages '(ru)'
@@ -103,8 +103,34 @@ lint:
 format:
 	xcrun swift-format format --in-place Sources/*.swift Tests/*.swift Tools/*.swift
 
-$(BUILD)/release-check: Sources/Updates.swift Sources/Localization.swift Tests/ReleaseCheck.swift Makefile | $(BUILD)
-	$(SWIFT) $(FLAGS) Sources/Updates.swift Sources/Localization.swift Tests/ReleaseCheck.swift -o "$@"
+$(BUILD)/release-check: Sources/Updates.swift Sources/Release.swift Sources/Localization.swift Tests/ReleaseCheck.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) Sources/Updates.swift Sources/Release.swift Sources/Localization.swift Tests/ReleaseCheck.swift -o "$@"
+
+$(BUILD)/sign-update: Sources/Release.swift Tools/SignUpdate.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) Sources/Release.swift Tools/SignUpdate.swift -o "$@"
+
+.PHONY: create-release-key sign-update test-update test-menu
+$(BUILD)/menu-check: $(LIB) Tests/UpdateMenu.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) $(LIB) Tests/UpdateMenu.swift -o "$@"
+
+test-menu: app $(BUILD)/menu-check
+	$(BUILD)/menu-check "$(APP)"
+
+$(BUILD)/update-fixture: $(LIB) Tests/UpdateIntegration.swift Makefile | $(BUILD)
+	$(SWIFT) $(FLAGS) $(LIB) Tests/UpdateIntegration.swift -o "$@"
+
+test-update: $(BUILD)/update-fixture
+	/bin/zsh Tests/UpdateIntegration.zsh "$(BUILD)/update-fixture"
+
+create-release-key: $(BUILD)/sign-update
+	$(BUILD)/sign-update create-key
+
+VERSION = $$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
+UPDATE_KEY = $$(plutil -extract ShutterKeyUpdatePublicKey raw Resources/Info.plist)
+
+sign-update: $(BUILD)/sign-update
+	$(BUILD)/sign-update sign "$(VERSION)" "$(UPDATE_KEY)" "$(BUILD)/dist/ShutterKey.zip"
+	cd $(BUILD)/dist && shasum -a 256 ShutterKey.dmg ShutterKey.zip ShutterKey.update.json > SHA256SUMS
 
 check-release: $(BUILD)/release-check
-	$(BUILD)/release-check "$$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
+	$(BUILD)/release-check "$(VERSION)" "$(UPDATE_KEY)"

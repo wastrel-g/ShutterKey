@@ -35,7 +35,7 @@ private final class FakeLogin: LoginService {
 }
 
 @MainActor
-private final class TestDriver: NSObject, NSApplicationDelegate {
+final class TestDriver: NSObject, NSApplicationDelegate {
     private var checks = 0
     private var quitAttempts = 0
     private lazy var subject = AppDelegate(
@@ -49,7 +49,7 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
             return .granted
         })
 
-    private func check(_ success: Bool, _ message: String, line: Int = #line) {
+    func check(_ success: Bool, _ message: String, line: Int = #line) {
         guard success else {
             print("FAIL at line \(line): \(message)")
             exit(1)
@@ -61,7 +61,7 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
         Task {
             do {
                 try bundle()
-                try updates()
+                try await updates()
                 policy()
                 switching()
                 await delayedPolicy()
@@ -283,54 +283,6 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         check(quitAttempts == 2, "cancelled quit must keep the app running")
         print("\(checks) checks passed")
-    }
-
-    private func updates() throws {
-        for value in [
-            "1", "1.2", "1.2.3.4", "v1.2.3", "01.2.3", "1..2", "1.-1.2", "1.0.+2",
-            "1.0.0-rc", "1.2.3/", "1.2.3?token=x", "1.2.3\n", "1.2.1000000",
-        ] {
-            check(ReleaseVersion(value) == nil, "malformed release version")
-        }
-        let current = ReleaseVersion("1.9.9")!
-        let newer = ReleaseVersion("1.10.0")!
-        check(newer > current && newer < ReleaseVersion("2.0.0")!, "numeric version order")
-        check(
-            newer.download.absoluteString
-                == "https://github.com/wastrel-g/ShutterKey/releases/download/v1.10.0/ShutterKey.dmg",
-            "download host and path")
-        check(
-            UpdateCheck.endpoint.absoluteString == "https://api.github.com/repos/wastrel-g/ShutterKey/releases/latest",
-            "official release endpoint")
-        let asset: [String: Any] = [
-            "name": "ShutterKey.dmg", "size": 32768, "state": "uploaded",
-            "browser_download_url": "https://example.invalid/another-file",
-        ]
-        var entry: [String: Any] = [
-            "tag_name": "v1.10.0", "prerelease": false, "draft": false, "assets": [asset],
-        ]
-        func evaluate(_ changed: [String: Any] = [:]) throws -> UpdateState {
-            let payload = entry.merging(changed) { _, value in value }
-            return UpdateCheck.result(data: try JSONSerialization.data(withJSONObject: payload), current: current)
-        }
-        check(try evaluate() == .available(newer), "stable update")
-        check(try evaluate(["tag_name": "v1.9.9"]) == .current, "same version")
-        check(try evaluate(["tag_name": "v1.9.8"]) == .current, "no downgrade")
-        check(try evaluate(["prerelease": true]) == .failed, "ignore prereleases")
-        check(try evaluate(["draft": true]) == .failed, "ignore drafts")
-        check(try evaluate(["tag_name": "v1.10.0/other"]) == .failed, "ignore invalid tag")
-        check(try evaluate(["assets": []]) == .failed, "missing installer")
-        check(try evaluate(["assets": [asset, asset]]) == .failed, "ambiguous installer")
-        for invalid in [["size": 0], ["state": "new"], ["name": "Fake.dmg"]] as [[String: Any]] {
-            let updated = asset.merging(invalid) { _, value in value }
-            check(try evaluate(["assets": [updated]]) == .failed, "incomplete installer")
-        }
-        entry.removeValue(forKey: "tag_name")
-        check(try evaluate() == .failed, "missing tag")
-        check(UpdateCheck.result(data: Data(), current: current) == .failed, "empty response")
-        check(
-            UpdateCheck.result(data: Data(count: UpdateCheck.maximumBytes + 1), current: current) == .failed,
-            "oversized response")
     }
 
     private func policy() {
@@ -753,11 +705,19 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
             menu.performActionForItem(at: 0)
             check(actions.last == .verify, "Return can only retry")
         }
-        for state in [UpdateState.idle, .checking, .current, .failed, .available(ReleaseVersion("1.2.3")!)] {
+        let newer = UpdateRelease(version: ReleaseVersion("1.2.3")!, size: 12, sha256: Data())
+        panel.update(.init(camera: camera, login: .enabled, automaticUpdates: true))
+        let preferences = menu.items.compactMap(\.submenu).first!
+        let toggle = preferences.items.first { $0.identifier?.rawValue == "automaticUpdates" }
+        check(toggle?.state == .on, "automatic updates checkmark")
+        for state in [
+            UpdateState.idle, .checking, .current(newer.version), .failed(.network), .available(newer),
+            .downloading(98), .waiting, .installing,
+        ] {
             panel.update(.init(camera: camera, login: .enabled, update: state))
             let item = menu.items.first { $0.identifier?.rawValue == "updates" }!
             check(item.title == state.title, "update title")
-            check(item.isEnabled == (state != .checking && state != .current), "update availability")
+            check(item.isEnabled == state.actionable, "update availability")
             check(menu.items.first?.identifier?.rawValue == "manage", "updates preserve camera controls")
             check(menu.size.width < 380, "update menu width")
         }

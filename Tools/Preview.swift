@@ -31,10 +31,23 @@ private final class PreviewDriver: NSObject, NSApplicationDelegate, NSMenuDelega
         }
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item = status
+        let version = ReleaseVersion("0.5.3")!
+        let newer = UpdateRelease(version: ReleaseVersion("0.5.4")!, size: 1, sha256: Data())
+        let update: UpdateState
+        switch mode {
+        case "searching": update = .checking
+        case "current": update = .current(version)
+        case "available": update = .available(newer)
+        case "downloading": update = .downloading(64)
+        case "installing": update = .installing
+        case "offline": update = .failed(.network)
+        default: update = .idle
+        }
         panel.update(
             .init(
-                camera: camera, login: ["locked", "lost", "unverified", "checking"].contains(mode) ? .enabled : .off,
-                includeLogin: mode == "free", pending: mode == "pending", expectsRestriction: mode == "lost"))
+                camera: camera, login: ["free", "pending", "busy"].contains(mode) ? .off : .enabled,
+                includeLogin: mode == "free", pending: mode == "pending", expectsRestriction: mode == "lost",
+                update: update, automaticUpdates: mode == "downloading"))
         panel.menu.delegate = self
         status.button?.image = StatusMenu.powerImage(blocked: camera.isBlocked)
         panel.attach(to: status)

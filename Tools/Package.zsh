@@ -79,6 +79,7 @@ mounted=0
 
 /bin/mv -f "$stage/$name" "$stage/ShutterKey.zip" "$build/dist/"
 cd "$build/dist"
+/bin/rm -f ShutterKey.update.json
 /usr/bin/shasum -a 256 "$name" ShutterKey.zip > SHA256SUMS
 /usr/bin/shasum -a 256 -c SHA256SUMS
 print "$build/dist/$name"

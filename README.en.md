@@ -55,9 +55,13 @@ ShutterKey never requests video or microphone access, captures frames, or adds a
 
 ## Updates
 
-Choose **Check for Updates**. If a newer release is available, choose **Download ShutterKey**. Quit ShutterKey, open the DMG, and replace the old copy in the same folder. Launch the new version and check Open at Login. Leave the existing camera profile in place.
+Choose **Check for Updates**. The menu stays open while the icon spins. If an update is available, choose **Update to…**. ShutterKey downloads the update, verifies the signature and restarts. The camera profile stays installed.
 
-ShutterKey contacts GitHub only when you request an update check. The installer and checksums are available on the [release page](https://github.com/wastrel-g/ShutterKey/releases/latest).
+Enable **Settings → Update Automatically** to install new releases hands-free. ShutterKey checks GitHub when you enable the setting and once a day while the app is running. This setting is off by default. With it turned off, ShutterKey contacts GitHub only at your request.
+
+Updating requires write access to the folder containing the app. If access is restricted, move ShutterKey into the Applications folder in your home directory.
+
+**Upgrading from 0.5.2 or earlier.** Download the [DMG](https://github.com/wastrel-g/ShutterKey/releases/latest/download/ShutterKey.dmg), quit ShutterKey from the menu, replace the copy in Applications and launch the new app. Leave the camera profile installed. Future updates run inside ShutterKey.
 
 ## Uninstall
 

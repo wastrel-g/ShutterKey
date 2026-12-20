@@ -6,6 +6,8 @@ final class StatusMenu: NSObject {
     var onAction: ((MenuAction) -> Void)?
     var onShortcut: (() -> Bool)?
     private weak var statusItem: NSStatusItem?
+    private weak var updateItem: NSMenuItem?
+    private var opening = false
     private let bundle: Bundle
 
     init(bundle: Bundle = .main) {
@@ -25,9 +27,18 @@ final class StatusMenu: NSObject {
     }
 
     func show() {
-        guard let item = statusItem, item.menu == nil, let button = item.button else { return }
-        item.menu = menu
-        button.performClick(nil)
+        guard !opening, statusItem?.menu == nil else { return }
+        opening = true
+        // Tracking a menu inside a main queue callback blocks subsequent MainActor work.
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.opening = false
+                guard let item = self.statusItem, item.menu == nil, let button = item.button else { return }
+                item.menu = self.menu
+                button.performClick(nil)
+            }
+        }
     }
 
     static func isShortcut(event: NSEvent.EventType?, buttons: Int, modifiers: NSEvent.ModifierFlags) -> Bool {
@@ -102,20 +113,30 @@ final class StatusMenu: NSObject {
         case .unavailable:
             add(localized("Настройки автозапуска", "Login Items Settings"), .approveLogin)
         }
-        let settings = NSMenuItem(
-            title: localized("Настройки macOS", "System Settings"), action: nil, keyEquivalent: "")
+        let settings = NSMenuItem(title: localized("Настройки", "Settings"), action: nil, keyEquivalent: "")
         setSymbol("gearshape", for: settings)
         let submenu = NSMenu(title: settings.title)
         submenu.autoenablesItems = false
         submenu.allowsContextMenuPlugIns = false
         if #available(macOS 15.2, *) { submenu.automaticallyInsertsWritingToolsItems = false }
+        let automatic = add(
+            localized("Обновляться автоматически", "Update Automatically"), .automaticUpdates, in: submenu)
+        automatic.state = state.automaticUpdates ? .on : .off
+        automatic.toolTip = localized(
+            "Раз в сутки проверять обновления и устанавливать их с перезапуском ShutterKey",
+            "Check daily, install updates and restart ShutterKey")
+        submenu.addItem(.separator())
         add(localized("Доступ к камере", "Camera Access"), .cameraSettings, in: submenu)
         add(localized("Экранное время", "Screen Time"), .screenTime, in: submenu)
         settings.submenu = submenu
         menu.addItem(settings)
-        let update = add(state.update.title, .updates, symbol: state.update.symbol)
-        update.isEnabled = state.update != .checking && state.update != .current
-        update.toolTip = localized("Проверить версию на GitHub", "Check the latest release on GitHub")
+        let update = add(state.update.title, .updates)
+        updateItem = update
+        update.view = UpdateButton { [weak self, weak update] in
+            guard let self, let update, update.menu === self.menu else { return }
+            self.selected(update)
+        }
+        displayUpdate(state.update, enabled: !state.busy)
         menu.addItem(.separator())
         let quit = add(localized("Выйти из ShutterKey", "Quit ShutterKey"), .quit, symbol: "touchid", key: "q")
         quit.toolTip = localized(
@@ -124,6 +145,18 @@ final class StatusMenu: NSObject {
         if state.busy {
             for item in menu.items { item.isEnabled = false }
         }
+    }
+
+    func displayUpdate(_ value: UpdateState, enabled: Bool) {
+        guard let item = updateItem, let button = item.view as? UpdateButton else { return }
+        item.title = value.title
+        item.isEnabled = enabled && value.actionable
+        item.toolTip = value.help
+        button.display(value, enabled: enabled)
+    }
+
+    func highlightUpdate(_ item: NSMenuItem?) {
+        (updateItem?.view as? UpdateButton)?.menuHighlight = item === updateItem
     }
 
     private func addFooter() {
