@@ -5,6 +5,8 @@ import Foundation
 final class CameraMonitor: NSObject {
     private let system = CMIOObjectID(kCMIOObjectSystemObject)
     private let preferences = UserDefaults(suiteName: CameraPolicy.domain)
+    private let readPolicy: () -> CameraPolicy
+    private var followUp: Task<Void, Never>?
     private var devices: [CMIOObjectID]?
     private var observed = Set<CMIOObjectID>()
     private var listening = false
@@ -12,8 +14,13 @@ final class CameraMonitor: NSObject {
     private(set) var state = CameraState(policy: .unverified, activity: .unknown)
     var onChange: ((CameraState) -> Void)?
 
+    init(readPolicy: @escaping () -> CameraPolicy = CameraPolicy.read) {
+        self.readPolicy = readPolicy
+        super.init()
+    }
+
     private lazy var listListener: CMIOObjectPropertyListenerBlock = { [weak self] _, _ in
-        Task { @MainActor in self?.refresh() }
+        Task { @MainActor in self?.refreshAfterChange() }
     }
     private lazy var activityListener: CMIOObjectPropertyListenerBlock = { [weak self] _, _ in
         Task { @MainActor in self?.sample() }
@@ -23,12 +30,14 @@ final class CameraMonitor: NSObject {
         guard !started else { return }
         started = true
         preferences?.addObserver(self, forKeyPath: CameraPolicy.key, options: [], context: nil)
-        refresh()
+        refreshAfterChange()
     }
 
     func stop() {
         guard started else { return }
         started = false
+        followUp?.cancel()
+        followUp = nil
         preferences?.removeObserver(self, forKeyPath: CameraPolicy.key)
         if listening {
             var list = address(kCMIOHardwarePropertyDevices)
@@ -43,7 +52,21 @@ final class CameraMonitor: NSObject {
         forKeyPath keyPath: String?, of object: Any?,
         change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?
     ) {
-        Task { @MainActor in self.refresh() }
+        Task { @MainActor in self.refreshAfterChange() }
+    }
+
+    // Managed preferences and the device list can arrive in either order.
+    func refreshAfterChange(delays: [Duration] = [.milliseconds(250), .milliseconds(750), .seconds(2), .seconds(4)]) {
+        guard started else { return }
+        followUp?.cancel()
+        refresh()
+        followUp = Task { [weak self] in
+            for delay in delays {
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard !Task.isCancelled, let self, self.started else { return }
+                self.refresh()
+            }
+        }
     }
 
     func refresh() {
@@ -60,7 +83,7 @@ final class CameraMonitor: NSObject {
     private func sample() {
         guard started else { return }
         let activity = CameraActivity.resolve(devices?.map { running($0) })
-        let next = CameraState(policy: .read(), activity: activity)
+        let next = CameraState(policy: readPolicy(), activity: activity)
         guard next != state else { return }
         state = next
         onChange?(state)

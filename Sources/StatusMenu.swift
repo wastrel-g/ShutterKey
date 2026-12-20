@@ -4,6 +4,8 @@ import AppKit
 final class StatusMenu: NSObject {
     let menu = NSMenu(title: "ShutterKey")
     var onAction: ((MenuAction) -> Void)?
+    var onShortcut: (() -> Bool)?
+    private weak var statusItem: NSStatusItem?
     private let bundle: Bundle
 
     init(bundle: Bundle = .main) {
@@ -13,6 +15,31 @@ final class StatusMenu: NSObject {
         menu.minimumWidth = 266
         menu.allowsContextMenuPlugIns = false
         if #available(macOS 15.2, *) { menu.automaticallyInsertsWritingToolsItems = false }
+    }
+
+    func attach(to item: NSStatusItem) {
+        statusItem = item
+        item.button?.target = self
+        item.button?.action = #selector(clicked)
+        item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+    }
+
+    func show() {
+        guard let item = statusItem, item.menu == nil, let button = item.button else { return }
+        item.menu = menu
+        button.performClick(nil)
+    }
+
+    static func isShortcut(event: NSEvent.EventType?, buttons: Int, modifiers: NSEvent.ModifierFlags) -> Bool {
+        // The system can deliver a secondary click as a primary click on macOS 27.
+        event == .rightMouseDown || buttons == 2 || modifiers.contains(.option)
+    }
+
+    @objc private func clicked() {
+        let shortcut = Self.isShortcut(
+            event: NSApp.currentEvent?.type, buttons: NSEvent.pressedMouseButtons, modifiers: NSEvent.modifierFlags)
+        if shortcut, onShortcut?() == true { return }
+        show()
     }
 
     static func powerImage(blocked: Bool) -> NSImage? {

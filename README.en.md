@@ -28,16 +28,22 @@ ShutterKey uses a configuration profile to block camera access for all users on 
 
 1. Open [ShutterKey.dmg](https://github.com/wastrel-g/ShutterKey/releases/latest/download/ShutterKey.dmg), drag ShutterKey into Applications, then launch it from there.
 2. End any video calls. Click the red ring in the menu bar, then the camera icon. You can also click the text in the top row or press Return.
-3. In System Settings, open General, then Device Management. Select **ShutterKey** under Downloaded. Review the single camera restriction and [install the profile](https://support.apple.com/guide/mac-help/mh35561/mac) with administrator approval.
+3. ShutterKey opens System Settings. Double-click **ShutterKey** under Downloaded. Review the single camera restriction and [install the profile](https://support.apple.com/guide/mac-help/mh35561/mac) with administrator approval. Wait for the ⏻ icon.
 
 The app is ad hoc signed and has not been notarized by Apple. Gatekeeper may block the first launch. Read [Apple's guidance](https://support.apple.com/102445) or [build from source](Docs/Development.md).
 
 ## Controls
 
+After setup, right-click or **Option-click (⌥)** the menu bar icon to run the top row's action directly. Click normally to open the menu.
+
 | Icon | Status |
 | --- | --- |
 | ⏻ | macOS enforces the camera restriction and reports no video devices. Click the blue camera to unblock access. |
 | Red ring | The camera block is off or unverified. Open the menu for details. |
+
+If you close System Settings before installing, click the top row to return. If the profile has disappeared from Downloaded, choose **Open Profile Again**.
+
+On macOS 15 and later, open General → Device Management in System Settings. On [macOS 14](https://support.apple.com/guide/mac-help/mh35561/14.0/mac/14.0), open Privacy & Security → Profiles.
 
 If no fingerprints are enrolled, ShutterKey uses system authentication. macOS may also ask for administrator approval to remove the profile. Quitting the app or turning off Open at Login from the menu requires authentication.
 

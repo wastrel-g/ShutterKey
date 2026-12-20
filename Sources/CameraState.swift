@@ -45,8 +45,7 @@ enum CameraActivity: Equatable {
         switch self {
         case .idle: localized("Камера не используется", "Camera idle")
         case .active: localized("Камера используется", "Camera in use")
-        case .unavailable: localized("Камеры не обнаружены", "No cameras detected")
-        case .unknown: localized("Активность камеры неизвестна", "Camera activity unknown")
+        case .unavailable, .unknown: localized("Активность камеры неизвестна", "Camera activity unknown")
         }
     }
 }

@@ -33,7 +33,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.item = item
         controls.menu.delegate = self
         controls.onAction = { [weak self] action in self?.perform(action) }
-        item.menu = controls.menu
+        controls.onShortcut = { [weak self] in
+            guard let self, !self.busy else { return false }
+            let displayed = self.state.shortcut
+            self.camera.refresh()
+            guard let action = self.state.shortcut, action == displayed else { return false }
+            self.perform(action)
+            return true
+        }
+        controls.attach(to: item)
         camera.onChange = { [weak self] value in self?.receive(value) }
         camera.start()
         receive(camera.state)
@@ -75,7 +83,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             value.policy == .unmanaged && expectsRestriction
             ? localized("Системный запрет снят. ", "Camera restriction removed. ") : ""
         let label = "ShutterKey. " + warning + value.summary
-        button.toolTip = label
+        button.toolTip =
+            label + "\n"
+            + localized(
+                "Правый клик или ⌥ + клик для быстрого доступа", "Right-click or ⌥-click for quick access")
         button.setAccessibilityLabel(label)
         if tracking { controls.update(state) }
     }
@@ -85,7 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if previous?.bundleIdentifier == "com.apple.systempreferences" { refresh() }
     }
 
-    @objc private func refresh() { camera.refresh() }
+    @objc private func refresh() { camera.refreshAfterChange() }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showMenu()
@@ -95,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func showMenu() {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.tracking, !self.busy else { return }
-            self.item?.button?.performClick(nil)
+            self.controls.show()
         }
     }
 
@@ -115,6 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuDidClose(_ menu: NSMenu) {
         tracking = false
+        item?.menu = nil
         if update == .current { update = .idle }
     }
 
@@ -185,7 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let result = await ProfileRemoval.remove(gate: gate)
             if result == .removed { expectsRestriction = false }
             busy = false
-            camera.refresh()
+            camera.refreshAfterChange()
             receive(camera.state)
             switch result {
             case .removed, .cancelled: break
@@ -213,7 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do {
                 try await SystemActions.presentProfile()
                 busy = false
-                camera.refresh()
+                camera.refreshAfterChange()
                 guard camera.state.policy != .denied else { return }
                 pendingUntil = Date().addingTimeInterval(8 * 60)
                 open(.profiles)

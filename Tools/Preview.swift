@@ -36,7 +36,7 @@ private final class PreviewDriver: NSObject, NSApplicationDelegate, NSMenuDelega
                 includeLogin: mode == "free", pending: mode == "pending", expectsRestriction: mode == "lost"))
         panel.menu.delegate = self
         status.button?.image = StatusMenu.powerImage(blocked: camera.isBlocked)
-        status.menu = panel.menu
+        panel.attach(to: status)
         switch ProcessInfo.processInfo.environment["PREVIEW_THEME"] {
         case "light": panel.menu.appearance = NSAppearance(named: .aqua)
         case "dark": panel.menu.appearance = NSAppearance(named: .darkAqua)
@@ -110,6 +110,7 @@ private final class PreviewDriver: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        item?.menu = nil
         print("menu closed")
         DispatchQueue.main.async { NSApp.terminate(nil) }
     }

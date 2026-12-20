@@ -63,6 +63,8 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
                 try bundle()
                 try updates()
                 policy()
+                switching()
+                await delayedPolicy()
                 try login()
                 try menu()
                 await authorization()
@@ -82,6 +84,66 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
                 exit(1)
             }
         }
+    }
+
+    private func switching() {
+        var state = MenuState(camera: .init(policy: .unmanaged, activity: .idle), login: .enabled)
+        let off = localized("Блокировка выключена", "Camera block off")
+        check(state.title == off && state.shortcut == .block, "unrestricted camera")
+        state.camera.activity = .unavailable
+        check(state.title == off && !state.camera.isBlocked, "empty list alone says nothing about hardware")
+        check(state.shortcut == .block, "can block before devices reappear")
+        state.pending = true
+        check(state.title == localized("Ожидание установки", "Waiting for installation"), "profile pending")
+        check(state.detail.contains(localized("Загружено", "Downloaded")), "point to the downloaded profile")
+        check(state.shortcut == .resumeInstall, "resume without loading a second profile")
+        state.camera.policy = .denied
+        check(state.camera.isBlocked && state.shortcut == .manage, "policy arrives after empty inventory")
+        state.pending = false
+        state.busy = true
+        check(state.shortcut == nil, "no interaction during approval")
+        state.busy = false
+        state.notice = "Retry"
+        check(state.shortcut == nil, "read the error before retrying")
+        state.notice = nil
+        state.camera.policy = .unmanaged
+        check(state.title == off && state.primary == .block, "profile removed before devices return")
+        state.camera.activity = .idle
+        check(state.title == off, "device reappears after removal")
+        state.camera.policy = .denied
+        check(state.shortcut == nil && !state.camera.isBlocked, "no shortcut while a restricted device is visible")
+        state.camera.activity = .unavailable
+        check(
+            state.camera.isBlocked && state.title == localized("Камера заблокирована", "Camera blocked"),
+            "device list catches up after reinstall")
+        state.camera.policy = .unverified
+        check(state.shortcut == nil && !state.camera.isBlocked, "unknown policy requires a menu")
+        state.camera.policy = .unmanaged
+        state.login = .off
+        state.includeLogin = true
+        check(state.shortcut == nil, "show combined setup before enabling login")
+    }
+
+    private func delayedPolicy() async {
+        var policy = CameraPolicy.unmanaged
+        let monitor = CameraMonitor { policy }
+        monitor.start()
+        check(monitor.state.policy == .unmanaged, "initial camera preference")
+        await withCheckedContinuation { ready in
+            monitor.onChange = { state in
+                guard state.policy == .denied else { return }
+                monitor.onChange = nil
+                ready.resume()
+            }
+            monitor.refreshAfterChange(delays: [.zero])
+            policy = .denied
+        }
+        check(monitor.state.policy == .denied, "late change without a second event")
+        monitor.refreshAfterChange(delays: [.zero])
+        monitor.stop()
+        policy = .unmanaged
+        await Task.yield()
+        check(monitor.state.policy == .denied, "ignore a scheduled refresh after stop")
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -471,6 +533,11 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
     }
 
     private func menu() throws {
+        check(!StatusMenu.isShortcut(event: .leftMouseDown, buttons: 1, modifiers: []), "normal menu click")
+        check(!StatusMenu.isShortcut(event: nil, buttons: 0, modifiers: []), "keyboard menu access")
+        check(StatusMenu.isShortcut(event: .rightMouseDown, buttons: 0, modifiers: []), "secondary click")
+        check(StatusMenu.isShortcut(event: .leftMouseDown, buttons: 2, modifiers: []), "secondary press via menu bar")
+        check(StatusMenu.isShortcut(event: .leftMouseDown, buttons: 1, modifiers: [.option]), "Option-click")
         let bundle = Bundle(path: CommandLine.arguments[1])!
         let panel = StatusMenu(bundle: bundle)
         let camera = CameraState(policy: .denied, activity: .unavailable)
@@ -519,6 +586,7 @@ private final class TestDriver: NSObject, NSApplicationDelegate {
         (menu.items[0].view as! NSButton).performClick(nil)
         check(actions.last == .block, "click the camera to block")
         panel.update(.init(camera: open, login: .off, pending: true))
+        check(menu.size.width < 380 && menu.size.height < 270, "pending instruction fits the menu")
         (menu.items[0].view as! NSButton).performClick(nil)
         check(actions.last == .resumeInstall, "continue after partial installation")
         for state in [UpdateState.idle, .checking, .current, .failed, .available(ReleaseVersion("1.2.3")!)] {

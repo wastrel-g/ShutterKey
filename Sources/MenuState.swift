@@ -28,6 +28,13 @@ struct MenuState {
         primary == .block && login == .off && includeLogin && !restrictionLost
     }
 
+    var shortcut: MenuAction? {
+        guard !busy, notice == nil, !combineSetup else { return nil }
+        if camera.isBlocked { return .manage }
+        guard camera.policy == .unmanaged else { return nil }
+        return primary
+    }
+
     var title: String {
         if camera.activity == .active { return localized("Камера используется", "Camera in use") }
         if camera.isBlocked { return localized("Камера заблокирована", "Camera blocked") }
@@ -35,11 +42,7 @@ struct MenuState {
         if pending { return localized("Ожидание установки", "Waiting for installation") }
         if restrictionLost { return localized("Системный запрет снят", "Camera restriction removed") }
         if camera.policy == .unverified { return localized("Блокировка не подтверждена", "Camera block unverified") }
-        switch camera.activity {
-        case .idle: return localized("Блокировка выключена", "Camera block off")
-        case .unavailable: return localized("Камера не найдена", "No camera found")
-        case .unknown, .active: return localized("Нет данных о камере", "Camera status unavailable")
-        }
+        return localized("Блокировка выключена", "Camera block off")
     }
 
     var detail: String {
@@ -50,7 +53,7 @@ struct MenuState {
                 ? localized("Снять блокировку", "Unblock camera")
                 : localized("Снять системный запрет", "Remove camera restriction")
         case .resumeInstall:
-            return localized("Завершить установку в macOS", "Finish setup in System Settings")
+            return localized("Дважды нажмите ShutterKey в «Загружено»", "Double-click ShutterKey in Downloaded")
         default:
             if restrictionLost { return localized("Восстановить блокировку", "Restore camera block") }
             return combineSetup
