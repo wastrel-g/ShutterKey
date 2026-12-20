@@ -1,0 +1,275 @@
+import AppKit
+import ServiceManagement
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let camera = CameraMonitor()
+    private let gate: OwnerGate
+    private let preferences = UserDefaults.standard
+    private let controls = StatusMenu()
+    private var expectsRestriction: Bool {
+        get { preferences.bool(forKey: "expectsRestriction") }
+        set {
+            if newValue != expectsRestriction { preferences.set(newValue, forKey: "expectsRestriction") }
+        }
+    }
+    private var item: NSStatusItem?
+    private var pendingUntil: Date?
+    private var busy = false {
+        didSet { if tracking { controls.update(state) } }
+    }
+    private var approvedQuit = false
+    private var notice: String?
+    private var tracking = false
+    private var update: UpdateState = .idle
+
+    init(gate: OwnerGate = OwnerGate()) {
+        self.gate = gate
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.item = item
+        controls.menu.delegate = self
+        controls.onAction = { [weak self] action in self?.perform(action) }
+        item.menu = controls.menu
+        camera.onChange = { [weak self] value in self?.receive(value) }
+        camera.start()
+        receive(camera.state)
+
+        let workspace = NSWorkspace.shared.notificationCenter
+        for event in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(refresh), name: event, object: nil)
+        }
+        workspace.addObserver(
+            self, selector: #selector(appDeactivated(_:)),
+            name: NSWorkspace.didDeactivateApplicationNotification, object: nil)
+        // Respect changes the user made after installation.
+        if CommandLine.arguments.dropFirst().contains("--enable-login"),
+            !preferences.bool(forKey: "loginConfigured"), LoginState.current == .off
+        {
+            setLogin(true)
+        }
+        if notice != nil || (!preferences.bool(forKey: "shownMenu") && LoginState.current != .enabled) {
+            showMenu()
+        }
+    }
+
+    private var state: MenuState {
+        MenuState(
+            camera: camera.state, login: .current,
+            includeLogin: !preferences.bool(forKey: "loginConfigured"),
+            pending: (pendingUntil ?? .distantPast) > Date(), busy: busy, notice: notice,
+            expectsRestriction: expectsRestriction, update: update)
+    }
+
+    private func receive(_ value: CameraState) {
+        if value.policy == .denied {
+            pendingUntil = nil
+            expectsRestriction = true
+        }
+        guard let button = item?.button else { return }
+        button.image = StatusMenu.powerImage(blocked: value.isBlocked)
+        let warning =
+            value.policy == .unmanaged && expectsRestriction
+            ? localized("Системный запрет снят. ", "Camera restriction removed. ") : ""
+        let label = "ShutterKey. " + warning + value.summary
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+        if tracking { controls.update(state) }
+    }
+
+    @objc private func appDeactivated(_ notification: Notification) {
+        let previous = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        if previous?.bundleIdentifier == "com.apple.systempreferences" { refresh() }
+    }
+
+    @objc private func refresh() { camera.refresh() }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMenu()
+        return false
+    }
+
+    private func showMenu() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.tracking, !self.busy else { return }
+            self.item?.button?.performClick(nil)
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard !tracking else { return }
+        camera.refresh()
+        if LoginState.current == .enabled && !preferences.bool(forKey: "loginConfigured") {
+            preferences.set(true, forKey: "loginConfigured")
+        }
+        controls.update(state)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        tracking = true
+        if !preferences.bool(forKey: "shownMenu") { preferences.set(true, forKey: "shownMenu") }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        tracking = false
+        if update == .current { update = .idle }
+    }
+
+    private func perform(_ action: MenuAction) {
+        guard !busy else { return }
+        notice = nil
+        camera.refresh()
+        let current = state
+        switch action {
+        case .quit:
+            NSApp.terminate(nil)
+        case .block, .reopenProfile:
+            guard current.camera.policy != .denied else {
+                showMenu()
+                return
+            }
+            if current.combineSetup { setLogin(true, showApproval: false) }
+            beginInstall()
+        case .resumeInstall:
+            if current.camera.policy == .denied { showMenu() } else { open(.profiles) }
+        case .manage:
+            guard current.camera.policy == .denied else {
+                showMenu()
+                return
+            }
+            removeRestriction()
+        case .login:
+            if current.login == .enabled {
+                authorize(.disableLogin) { [weak self] in self?.setLogin(false) }
+            } else {
+                setLogin(true)
+                if notice != nil { showMenu() }
+            }
+        case .approveLogin:
+            SMAppService.openSystemSettingsLoginItems()
+        case .cameraSettings: open(.camera)
+        case .screenTime: open(.screenTime)
+        case .updates: checkForUpdates()
+        case .dismiss: break
+        }
+    }
+
+    private func checkForUpdates() {
+        if case .available(let version) = update {
+            if NSWorkspace.shared.open(version.download) {
+                update = .idle
+            } else {
+                notice = localized("Не удалось открыть браузер", "Could not open the browser")
+                showMenu()
+            }
+            return
+        }
+        guard update != .checking,
+            let value = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+            let version = ReleaseVersion(value)
+        else { return }
+        update = .checking
+        showMenu()
+        Task {
+            update = await UpdateCheck.check(current: version)
+            if tracking { controls.update(state) }
+        }
+    }
+
+    private func removeRestriction() {
+        busy = true
+        Task {
+            let result = await ProfileRemoval.remove(gate: gate)
+            if result == .removed { expectsRestriction = false }
+            busy = false
+            camera.refresh()
+            receive(camera.state)
+            switch result {
+            case .removed, .cancelled: break
+            case .authenticationFailed:
+                notice = localized("macOS не подтвердила личность", "Authentication failed")
+                showMenu()
+            case .useSettings:
+                notice = localized(
+                    "Управление этим профилем доступно в macOS", "Manage this profile in System Settings")
+                open(.profiles)
+            case .failed:
+                notice = localized(
+                    "macOS не сняла запрет. Проверьте профиль", "Could not remove the restriction. Check the profile.")
+                open(.profiles)
+            case .stillRestricted:
+                notice = localized("macOS пока не подтвердила снятие запрета", "macOS has not confirmed removal yet")
+                showMenu()
+            }
+        }
+    }
+
+    private func beginInstall() {
+        busy = true
+        Task {
+            do {
+                try await SystemActions.presentProfile()
+                busy = false
+                camera.refresh()
+                guard camera.state.policy != .denied else { return }
+                pendingUntil = Date().addingTimeInterval(8 * 60)
+                open(.profiles)
+            } catch {
+                busy = false
+                notice = error.localizedDescription
+                showMenu()
+            }
+        }
+    }
+
+    private func open(_ pane: SystemActions.Pane) {
+        do { try SystemActions.open(pane) } catch {
+            notice = error.localizedDescription
+            showMenu()
+        }
+    }
+
+    private func setLogin(_ enabled: Bool, showApproval: Bool = true) {
+        preferences.set(true, forKey: "loginConfigured")
+        do {
+            try SystemActions.changeLogin(enabled: enabled)
+            if showApproval && enabled && LoginState.current == .needsApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            }
+        } catch { notice = error.localizedDescription }
+    }
+
+    private func authorize(_ action: ProtectedAction, completion: @escaping () -> Void) {
+        busy = true
+        Task {
+            let approval = await gate.request(action)
+            busy = false
+            if approval == .granted { completion() }
+            if approval == .failed { notice = localized("macOS не подтвердила личность", "Authentication failed") }
+            if notice != nil { showMenu() }
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if approvedQuit || SystemActions.isEndingSession(NSAppleEventManager.shared().currentAppleEvent) {
+            return .terminateNow
+        }
+        guard !busy else { return .terminateCancel }
+        // Retry after authentication to avoid the nested run loop of terminateLater.
+        authorize(.quit) { [weak self] in
+            guard let self else { return }
+            self.approvedQuit = true
+            defer { self.approvedQuit = false }
+            sender.terminate(nil)
+        }
+        return .terminateCancel
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        camera.stop()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+}

@@ -1,0 +1,56 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Docs/header-dark.png">
+    <img src="Docs/header-light.png" alt="ShutterKey" width="864">
+  </picture>
+</p>
+
+<p align="center">
+  <strong>Block camera access from the macOS menu bar</strong><br>
+  macOS 14 or later &nbsp; / &nbsp; Apple Silicon and Intel
+</p>
+
+<p align="center">
+  <a href="https://github.com/wastrel-g/ShutterKey/releases/latest/download/ShutterKey.dmg"><strong>Download for Mac</strong></a>
+  &nbsp;&nbsp; <a href="https://github.com/wastrel-g/ShutterKey/releases/latest/download/ShutterKey.zip">ZIP</a>
+  &nbsp;&nbsp; <a href="https://github.com/wastrel-g/ShutterKey/releases">Releases</a>
+  &nbsp;&nbsp; <a href="README.md">Русский</a>
+</p>
+
+<p align="center">
+  <img src="Docs/menu-en-light.png" alt="Camera blocked. Select the blue camera to unblock it." width="310">
+  <img src="Docs/menu-en-dark.png" alt="Camera block off. Select the top row to set up protection." width="310">
+</p>
+
+ShutterKey uses a configuration profile to block camera access for all users on a Mac. The restriction stays in place when you quit the app. If you have Touch ID set up, ShutterKey asks for a fingerprint to remove the restriction. **Each time you block the camera again, macOS requires you to reinstall the profile.**
+
+## Installation
+
+1. Open [ShutterKey.dmg](https://github.com/wastrel-g/ShutterKey/releases/latest/download/ShutterKey.dmg), drag ShutterKey into Applications, then launch it from there.
+2. End any video calls. Click the red ring in the menu bar, then the camera icon. You can also click the text in the top row or press Return.
+3. In System Settings, open General, then Device Management. Select **ShutterKey** under Downloaded. Review the single camera restriction and [install the profile](https://support.apple.com/guide/mac-help/mh35561/mac) with administrator approval.
+
+The app is ad hoc signed and has not been notarized by Apple. Gatekeeper may block the first launch. Read [Apple's guidance](https://support.apple.com/102445) or [build from source](Docs/Development.md).
+
+## Controls
+
+| Icon | Status |
+| --- | --- |
+| ⏻ | macOS enforces the camera restriction and reports no video devices. Click the blue camera to unblock access. |
+| Red ring | The camera block is off or unverified. Open the menu for details. |
+
+If no fingerprints are enrolled, ShutterKey uses system authentication. macOS may also ask for administrator approval to remove the profile. Quitting the app or turning off Open at Login from the menu requires authentication.
+
+ShutterKey never requests video or microphone access, captures frames, or adds a virtual camera. The [profile](Resources/ShutterKey-Camera-en.mobileconfig) sets only `allowCamera = false`. A Mac administrator can remove it outside the app. Apple has deprecated [this restriction](https://developer.apple.com/documentation/devicemanagement/restrictions) on unsupervised devices.
+
+## Updates
+
+Choose **Check for Updates**. If a newer release is available, choose **Download ShutterKey**. Quit ShutterKey, open the DMG, and replace the old copy in the same folder. Launch the new version and check Open at Login. Leave the existing camera profile in place.
+
+ShutterKey contacts GitHub only when you request an update check. The installer and checksums are available on the [release page](https://github.com/wastrel-g/ShutterKey/releases/latest).
+
+## Uninstall
+
+Unblock the camera, turn off Open at Login, quit ShutterKey, and move it to the Trash. If the app is already gone, remove the ShutterKey profile in Device Management.
+
+<p align="center"><a href="LICENSE">MIT</a> &nbsp;&nbsp; <strong>Created by wstrl</strong></p>

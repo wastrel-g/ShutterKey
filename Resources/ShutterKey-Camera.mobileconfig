@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+    <key>PayloadIdentifier</key>
+    <string>app.shutterkey.mac.profile</string>
+    <key>PayloadUUID</key>
+    <string>4698CF5D-57FA-44C9-A89B-6625E12D22F4</string>
+    <key>PayloadDisplayName</key>
+    <string>ShutterKey</string>
+    <key>PayloadDescription</key>
+    <string>Блокирует камеру для всех пользователей Mac. Снять запрет можно в меню ShutterKey или в разделе «Управление устройством». Потребуются права администратора.</string>
+    <key>PayloadOrganization</key>
+    <string>ShutterKey</string>
+    <key>PayloadScope</key>
+    <string>System</string>
+    <key>TargetDeviceType</key>
+    <integer>5</integer>
+    <key>PayloadRemovalDisallowed</key>
+    <true/>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key>
+            <string>com.apple.applicationaccess</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadIdentifier</key>
+            <string>app.shutterkey.mac.profile.restrictions</string>
+            <key>PayloadUUID</key>
+            <string>1EE30657-CCCC-44C3-97BA-B821094A9649</string>
+            <key>PayloadDisplayName</key>
+            <string>Запрет использования камеры</string>
+            <key>allowCamera</key>
+            <false/>
+        </dict>
+    </array>
+</dict>
+</plist>
